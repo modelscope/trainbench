@@ -5,12 +5,17 @@ import { streamChat, type ChatMessage } from '../api/models';
 
 /** Conversation history compression: when the token estimate exceeds the threshold, older messages are summarized into one system message and the most recent turns are kept verbatim (rolling summary). Only the conversation body (turns + this turn's user message) is processed - caller-assembled fixed system injections (persona / task guide / skills docs) must be present verbatim every round and hold nothing compressible. Summaries are persisted separately (conversation x model) and only grow, never recomputed: a summary already covering `covered` messages is reused, and only newly covered segments are summarized incrementally. Rendering and turns persistence stay full verbatim; compression only affects the outgoing request body. */
 
-/** Trigger threshold: about 75% of a 32k context. Qwen/DeepSeek vocabularies deviate from cl100k, so the value is conservative */
+/** Trigger threshold when the caller passes no system reservation (legacy callers): about a quarter of a 32k context. Qwen/DeepSeek vocabularies deviate from cl100k, so the value is conservative */
 const COMPRESS_THRESHOLD_TOKENS = 24000;
-/** Assumed model context when the setting is absent (wakeup turns of an old settings file): the total budget constraint together with the fixed system injection. The settings page offers 100K to 1M */
+/** Assumed model context when the setting is absent (wakeup turns of an old settings file): the total budget constraint together with the fixed system injection. The settings page offers 32K to 1M */
 export const DEFAULT_CONTEXT_TOKENS = 100_000;
-/** Reserve for output and encoding deviation */
+/** Floor of the output and encoding-deviation reserve */
 export const CONTEXT_RESERVE_TOKENS = 4096;
+
+/** Output and encoding-deviation reserve for one context size: at least 4096 tokens and 5% of the context. The estimate is calibrated, but the ratio is not persisted across restarts and drifts with the content language, so a large window needs a proportional margin - a fixed 4096 left 0.4% at 1M */
+export function contextReserveTokens(contextTokens: number): number {
+  return Math.max(CONTEXT_RESERVE_TOKENS, Math.round(contextTokens * 0.05));
+}
 /** Minimum conversation space kept after compression: no matter how large the system injection, the conversation must not be squeezed out */
 const MIN_DIALOGUE_TOKENS = 6000;
 /** Most recent messages kept verbatim after compression (turn semantics; the actual cut point aligns to a user boundary) */
@@ -22,20 +27,30 @@ const IMAGE_TOKENS = 800;
 /** Structural overhead per message (role marker etc.) */
 const MSG_OVERHEAD_TOKENS = 8;
 
-/* Calibration factor between the cl100k estimate and the real prompt_tokens of the serving model (Qwen/DeepSeek vocabularies deviate): updated by recordPromptTokens as an exponential moving average; stays 1 when the upstream never reports usage (then everything is pure estimation) */
-let calibrationRatio = 1;
-let calibrationSeen = false;
+/* Calibration factor between the cl100k estimate and the real prompt_tokens of the serving model (Qwen/DeepSeek vocabularies deviate): updated by recordPromptTokens as an exponential moving average; stays 1 when the upstream never reports usage (then everything is pure estimation). Kept per model: model families deviate differently, and one shared factor would be pulled back and forth by comparison turns and by a conversation continued under another model */
+const calibration = new Map<string, { ratio: number; seen: boolean }>();
 
-/** Feeds one real prompt_tokens reported by the server back into the estimate. Absent/invalid usage is ignored, so upstreams that never send usage keep working with the pure estimate. `estimated` is an already-calibrated estimate (estimateTokens output), so the sample is converted back to the raw ratio first - folding the raw ratio directly would converge to the square root of the real deviation (sample = real / current ratio). */
-export function recordPromptTokens(actual: number | undefined, estimated: number): void {
-  if (!actual || !(actual > 0) || !(estimated > 0)) return;
-  /* Clamp the single sample: multimodal images (estimated at 800 each) and template overhead can produce wild ratios; the factor is only meant to absorb vocabulary deviation */
-  const sample = Math.min(4, Math.max(0.5, (actual * calibrationRatio) / estimated));
-  calibrationRatio = calibrationSeen ? calibrationRatio * 0.7 + sample * 0.3 : sample;
-  calibrationSeen = true;
+function calibrationOf(modelId: string): { ratio: number; seen: boolean } {
+  let entry = calibration.get(modelId);
+  if (!entry) {
+    entry = { ratio: 1, seen: false };
+    calibration.set(modelId, entry);
+  }
+  return entry;
 }
 
-export function estimateTokens(messages: ChatMessage[]): number {
+/** Feeds one real prompt_tokens reported by the server back into the estimate of that model. Absent/invalid usage is ignored, so upstreams that never send usage keep working with the pure estimate. `estimated` is an already-calibrated estimate (estimateTokens output for the same model), so the sample is converted back to the raw ratio first - folding the raw ratio directly would converge to the square root of the real deviation (sample = real / current ratio). */
+export function recordPromptTokens(modelId: string, actual: number | undefined, estimated: number): void {
+  if (!actual || !(actual > 0) || !(estimated > 0)) return;
+  const entry = calibrationOf(modelId);
+  /* Clamp the single sample: multimodal images (estimated at 800 each) and template overhead can produce wild ratios; the factor is only meant to absorb vocabulary deviation */
+  const sample = Math.min(4, Math.max(0.5, (actual * entry.ratio) / estimated));
+  entry.ratio = entry.seen ? entry.ratio * 0.7 + sample * 0.3 : sample;
+  entry.seen = true;
+}
+
+/** Token estimate of one request body; modelId selects the calibration factor (without it the raw cl100k count is used) */
+export function estimateTokens(messages: ChatMessage[], modelId?: string): number {
   let total = 0;
   /* Counting allows every character to encode: without allowedSpecial, gpt-tokenizer checks <|xxx|>-shaped text as disallowed and throws ("Disallowed special token found") - such literals in history (brought in when the agent reads data/logs) would crash the send flow before fetch, appearing as a stubborn error with no network request that switching models cannot fix. */
   const count = (s: string) => encode(s, { allowedSpecial: 'all' }).length;
@@ -47,7 +62,7 @@ export function estimateTokens(messages: ChatMessage[]): number {
     for (const c of m.toolCalls ?? []) total += count(`${c.name} ${c.arguments}`);
     if (m.images?.length) total += m.images.length * IMAGE_TOKENS;
   }
-  return Math.round(total * calibrationRatio);
+  return Math.round(total * (modelId ? calibrationOf(modelId).ratio : 1));
 }
 
 /** Text form of one message in the summary transcript (chain of thought excluded: summaries want conclusions, not process) */
@@ -193,11 +208,11 @@ export async function compressHistory(opts: {
   const threshold =
     opts.reservedTokens === undefined
       ? COMPRESS_THRESHOLD_TOKENS
-      : Math.max(MIN_DIALOGUE_TOKENS, (opts.contextTokens ?? DEFAULT_CONTEXT_TOKENS) - CONTEXT_RESERVE_TOKENS - opts.reservedTokens);
+      : Math.max(MIN_DIALOGUE_TOKENS, (opts.contextTokens ?? DEFAULT_CONTEXT_TOKENS) - contextReserveTokens(opts.contextTokens ?? DEFAULT_CONTEXT_TOKENS) - opts.reservedTokens);
   /* Deterministic pruning first (everything before the cut point, the same window the summary would replace): judged against the pruned body - if pruning alone fits the threshold, no summary request is made. Summary transcripts below still read the full text (a summary of a pruned head loses the conclusions) */
   const k = cutPoint(dialogue);
   const outgoing = pruneToolResults(dialogue, k);
-  if (estimateTokens(outgoing) <= threshold) return outgoing;
+  if (estimateTokens(outgoing, modelId) <= threshold) return outgoing;
   if (k <= 0) return outgoing;
 
   const stored = loadSummaries()[summaryKey(convId, modelId)];
@@ -215,10 +230,10 @@ export async function compressHistory(opts: {
   /* Summary windowing: the to-be-summarized segment (including the previous summary) is capped by token count; if over the limit, this round's cut point shrinks back to the last message that fits - covered advances one segment per round, long conversations catch up over several rounds. Uncapped, the first compression's transcript is the entire old conversation (measured at 69k tokens), the summary request itself exceeds the context and fails forever (only growing next round). */
   let cut = k;
   if (covered < k) {
-    let acc = estimateTokens([{ role: 'user', content: prevSummary }]);
+    let acc = estimateTokens([{ role: 'user', content: prevSummary }], modelId);
     let i = covered;
     for (; i < k; i++) {
-      const next = acc + estimateTokens([dialogue[i]]);
+      const next = acc + estimateTokens([dialogue[i]], modelId);
       if (acc > 0 && next > SUMMARIZER_INPUT_CAP_TOKENS) break;
       acc = next;
     }
@@ -264,7 +279,7 @@ export async function compressHistory(opts: {
         },
       );
       /* The summary request reports usage too: feed it back as a calibration sample */
-      recordPromptTokens(r.promptTokens, estimateTokens([{ role: 'system', content: SUMMARIZER_SYSTEM }, { role: 'user', content: transcript }]));
+      recordPromptTokens(modelId, r.promptTokens, estimateTokens([{ role: 'system', content: SUMMARIZER_SYSTEM }, { role: 'user', content: transcript }], modelId));
       /* A non-thinking model's entire output is mis-sorted into the thinking bucket by the splitter; same fallback as the main loop */
       const summary = (acc || accReasoning).trim();
       if (summary && r.finishReason === 'length' && attempt === 0 && roundMaxTokens < 8192) {

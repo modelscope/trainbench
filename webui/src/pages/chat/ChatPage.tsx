@@ -894,7 +894,8 @@ export function ChatPage() {
      longer matches the model (switched afterwards) is not sent. */
   const loraOptions = useMemo(() => {
     const base = modelConfigs.find((c) => c.id === single)?.model;
-    if (!base) return [];
+    /* twinkle:// uris and adapter_uri only mean something to a twinkle-server gateway: a local deployment of the same base model must not receive them */
+    if (!base || !twinkleIds.has(single)) return [];
     return remoteLoras
       .filter((l) => l.baseModel === base)
       .flatMap((l) => [
@@ -902,7 +903,7 @@ export function ChatPage() {
         /* The pushed copy outlives the server's checkpoint store */
         ...(l.hubModelId ? [{ value: l.hubModelId, label: l.hubModelId, hint: l.runId }] : []),
       ]);
-  }, [modelConfigs, single, remoteLoras]);
+  }, [modelConfigs, single, remoteLoras, twinkleIds]);
   const activeLora = loraOptions.some((o) => o.value === loraUri) ? loraUri : '';
   /* Radix items reject an empty value: the bare-model entry is this sentinel */
   const NO_LORA = 'base';
@@ -1197,6 +1198,8 @@ export function ChatPage() {
         ...(apiKey ? { apiKey } : {}),
         /* Context window the engine compresses and truncates against (settings page); sent per turn because expo mode keeps settings in the tab */
         contextTokens: settings.chatDefaults.contextLength,
+        /* The engine's user-facing copy (approval cards, notices) follows this page's language, not the machine preference */
+        uiLocale: locale,
         /* Master switch: the engine approves every approval in this turn directly (the engine-side equivalent of the former approveOrBypass) */
         ...(noApproval ? { noApproval: true } : {}),
         /* Sampling params come from the settings page (temperature / top_p of every chat surface). The LoRA choice is explicit: a pick, or '' for the bare base model over a connection's default LoRA */

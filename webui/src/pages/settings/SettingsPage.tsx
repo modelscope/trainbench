@@ -52,28 +52,37 @@ const EMPTY_DRAFT: Draft = {
 
 /* Credential input that never echoes a stored value: the server returns '***' for set
    tokens. Focusing clears the mask for editing; blurring an untouched field restores it.
-   Empty or masked posts keep the stored value server-side. */
-function TokenInput({ value, onChange, placeholder, className }: {
-  value: string; onChange: (v: string) => void; placeholder?: string; className?: string;
+   Empty or masked posts keep the stored value server-side, so removing a stored credential is
+   a separate explicit action (onClear), shown only while a stored value is there. */
+function TokenInput({ value, onChange, placeholder, className, onClear }: {
+  value: string; onChange: (v: string) => void; placeholder?: string; className?: string; onClear?: () => void;
 }) {
   const wasMasked = useRef(false);
+  const { t } = useT();
   return (
-    <Input
-      type="password"
-      value={value}
-      placeholder={placeholder}
-      spellCheck={false}
-      className={className}
-      onFocus={() => { wasMasked.current = value === '***'; if (wasMasked.current) onChange(''); }}
-      onBlur={() => { if (wasMasked.current && value === '') onChange('***'); wasMasked.current = false; }}
-      onChange={(e) => onChange(e.target.value.trim())}
-    />
+    <span className="flex items-center gap-2">
+      <Input
+        type="password"
+        value={value}
+        placeholder={placeholder}
+        spellCheck={false}
+        className={className}
+        onFocus={() => { wasMasked.current = value === '***'; if (wasMasked.current) onChange(''); }}
+        onBlur={() => { if (wasMasked.current && value === '') onChange('***'); wasMasked.current = false; }}
+        onChange={(e) => onChange(e.target.value.trim())}
+      />
+      {onClear && value === '***' && (
+        <Button size="sm" variant="ghost" onClick={onClear}>
+          {t('common.clear')}
+        </Button>
+      )}
+    </span>
   );
 }
 
 /** Preferences: one row per setting with no form wrapper - the toggles are independent, and a form would only add an unneeded submit button and validation state. Changes apply immediately. */
 export function SettingsPage() {
-  const { settings, update, reset, tipsDismissed, mode } = useSettings();
+  const { settings, update, clearCredential, reset, tipsDismissed, mode } = useSettings();
   const { t, locale, setLocale } = useT();
 
   /* The sidebar MS Token entry jumps in with the #ms-token anchor: scroll to the ModelScope token group. Re-scroll on hash change. */
@@ -486,6 +495,7 @@ export function SettingsPage() {
               onChange={(v) => update('serverApiKey', v || null)}
               placeholder={t('settings.serverApiKeyOptional')}
               className="w-64"
+              onClear={() => clearCredential('serverApiKey')}
             />
           </Row>
         </Group>
@@ -498,6 +508,7 @@ export function SettingsPage() {
               onChange={(v) => update('msToken', v)}
               placeholder="ms-…"
               className="w-64"
+              onClear={() => clearCredential('msToken')}
             />
             {/* Caught here: a browser cannot put such a value into a request header, every later request would throw */}
             {settings.msToken && !/^[\x21-\x7e]+$/.test(settings.msToken.trim()) && (
@@ -514,6 +525,7 @@ export function SettingsPage() {
               onChange={(v) => update('hfToken', v)}
               placeholder="hf_…"
               className="w-64"
+              onClear={() => clearCredential('hfToken')}
             />
           </Row>
         </Group>

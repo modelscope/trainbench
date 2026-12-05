@@ -1254,6 +1254,7 @@ export const en: Partial<MessageTable> = {
   'wf.upgradeFailed': 'Upgrade service failed: {detail}',
   'wf.upgradePendingRun': 'A legacy graph must complete upgrade confirmation before running',
   'wf.saveFlow': 'Save',
+  'wf.untitledFlow': 'Untitled experiment',
   'wf.flowNamePh': 'Experiment name',
   'wf.noActiveRun': 'No run is in progress, so this control has nothing to act on (start a run again after a page refresh).',
   'wf.flowRunning': 'This experiment\u2019s session is running',

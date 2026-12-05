@@ -2,7 +2,7 @@
 
 /** TrainBench backend client for training tasks. The backend is the task executor in the vite dev server (see vite.config.ts): one task = one `swift sft` / `swift pt` / `swift rl` subprocess (taskType selects; the RL algorithm is carried by params.rl_type). Core fields (model/dataset/tuner/plugins/GPU selection) are structured; other training knobs go through params as KV (key = CLI flag name); extra args written directly in the preview go through extraArgs. The full spawn args are assembled by the backend at creation and stored in args. */
 
-import { apiBase } from './base';
+import { apiBase, apiFetch } from './base';
 import { tStatic } from '../i18n/static';
 
 /** A single metric parsed from the training log (a swift logging_steps line) */
@@ -52,7 +52,7 @@ export interface TrainTaskInfo {
 }
 
 export async function listTrains(): Promise<TrainTaskInfo[]> {
-  const res = await fetch(apiBase() + '/api/train');
+  const res = await apiFetch(apiBase() + '/api/train');
   if (!res.ok) throw new Error(tStatic('api.loadTrainListFailed', { status: res.status }));
   return (await res.json()).tasks;
 }
@@ -79,7 +79,7 @@ export async function startTrain(input: {
   /** Resume lineage: which task's checkpoint to resume from (passed by one-click resume / research iteration) */
   parentTaskId?: string;
 }): Promise<string> {
-  const res = await fetch(apiBase() + '/api/train', {
+  const res = await apiFetch(apiBase() + '/api/train', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
@@ -89,7 +89,7 @@ export async function startTrain(input: {
 }
 
 export async function stopTrain(id: string): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/train/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  const res = await apiFetch(`${apiBase()}/api/train/${encodeURIComponent(id)}`, { method: 'DELETE' });
   if (!res.ok) throw new Error(tStatic('api.stopFailed', { status: res.status }));
 }
 
@@ -111,14 +111,14 @@ export interface TrainCheckpointsInfo {
 
 /** Checkpoint list + latest checkpoint (source of truth for resume); a missing task throws 404 */
 export async function listTrainCheckpoints(id: string): Promise<TrainCheckpointsInfo> {
-  const res = await fetch(`${apiBase()}/api/train/${encodeURIComponent(id)}/checkpoints`);
+  const res = await apiFetch(`${apiBase()}/api/train/${encodeURIComponent(id)}/checkpoints`);
   if (!res.ok) throw new Error(tStatic('api.loadFailed', { status: res.status }));
   return (await res.json()) as TrainCheckpointsInfo;
 }
 
 /** Prune old checkpoints: keep the latest `keep`, delete the rest; returns deleted and kept names */
 export async function pruneCheckpoints(id: string, keep = 1): Promise<{ pruned: string[]; kept: string[] }> {
-  const res = await fetch(`${apiBase()}/api/train/${encodeURIComponent(id)}/prune`, {
+  const res = await apiFetch(`${apiBase()}/api/train/${encodeURIComponent(id)}/prune`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ keep }),
@@ -129,7 +129,7 @@ export async function pruneCheckpoints(id: string, keep = 1): Promise<{ pruned: 
 
 /** Rename: only changes the display name in TrainBench; the task itself and its output directory are untouched */
 export async function renameTrain(id: string, name: string): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/train/${encodeURIComponent(id)}`, {
+  const res = await apiFetch(`${apiBase()}/api/train/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name }),
@@ -139,7 +139,7 @@ export async function renameTrain(id: string, name: string): Promise<void> {
 
 /** Tail of the execution log ring buffer (same shape as the /log endpoints of eval/export/deploy) */
 export async function getTrainLog(id: string): Promise<string[]> {
-  const res = await fetch(`${apiBase()}/api/train/${encodeURIComponent(id)}/log`);
+  const res = await apiFetch(`${apiBase()}/api/train/${encodeURIComponent(id)}/log`);
   if (!res.ok) throw new Error(tStatic('api.readLogFailed', { status: res.status }));
   return (await res.json()).lines;
 }
@@ -188,7 +188,7 @@ export interface ModelStructure {
 }
 
 export async function fetchModelStructure(model: string): Promise<ModelStructure> {
-  const res = await fetch(apiBase() + '/api/train/model-structure', {
+  const res = await apiFetch(apiBase() + '/api/train/model-structure', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model }),
@@ -204,7 +204,7 @@ export async function fetchDatasetPreview(
   dataset: string,
   n: number,
 ): Promise<{ rows: DatasetPreviewRow[]; truncated: boolean }> {
-  const res = await fetch(apiBase() + '/api/train/dataset-preview', {
+  const res = await apiFetch(apiBase() + '/api/train/dataset-preview', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ dataset, n }),
@@ -215,7 +215,7 @@ export async function fetchDatasetPreview(
 
 /** Registry of reward rule names (orm/prm): decides whether a reward entry is a rule name (no group) or a model id (own group) */
 export async function listOrmRules(): Promise<{ orm: string[]; prm: string[] }> {
-  const res = await fetch(apiBase() + '/api/train/orm-rules');
+  const res = await apiFetch(apiBase() + '/api/train/orm-rules');
   if (!res.ok) throw new Error(`orm-rules ${res.status}`);
   return res.json();
 }

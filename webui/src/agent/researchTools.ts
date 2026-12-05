@@ -372,9 +372,15 @@ metric_name: {
             model: { type: 'string', description: 'Base model; default is the session\'s base_model' },
             datasets: { type: 'array', items: { type: 'string' }, description: 'Training data (the data version path of this round)' },
             params: { type: 'object', description: 'Training knobs, key = flag name (e.g. max_steps/learning_rate/resume_from_checkpoint); default is the session snapshot. Executor-owned keys such as output_dir/model/dataset/tuner cannot be set (ignored when passed - the directories are assigned by the task executor)' },
-            gpus: { type: 'array', items: { type: 'integer' }, description: 'Local card ids; default is the session snapshot' },
-            gpu_count: { type: 'integer', description: 'Declared card count (no specific cards; mutually exclusive with gpus)' },
+            gpus: { type: 'array', items: { type: 'integer' }, description: 'Local card ids; default is the session snapshot (ignored in the remote form)' },
+            gpu_count: { type: 'integer', description: 'Declared card count (no specific cards; mutually exclusive with gpus; ignored in the remote form)' },
             ray_address: { type: 'string', description: 'Ray cluster address (effective when params.mode=ray): empty uses the session snapshot (default local cluster auto)' },
+            remote: {
+              type: 'boolean',
+              description:
+                'Run this round on the remote twinkle-server (LoRA on a resident base model; datasets must be hub ids, no local paths). ' +
+                'Required when the machine has no GPU and in exhibition mode (the server rejects every other form there); the remote run is scored through the same gateway',
+            },
             note: { type: 'string', description: 'Note of this round (what changed)' },
           },
           required: ['session_id'],
@@ -403,6 +409,9 @@ metric_name: {
           ? args.datasets.map(String).filter(Boolean)
           : [];
         if (!datasets.length) return 'Missing datasets (the training data path of this round).';
+        /* Remote form: training runs on the twinkle-server (LoRA on a resident base model), so local card selection is meaningless and dropped */
+        if (args.remote === true) params.mode = 'remote';
+        const remote = params.mode === 'remote';
         const gpus = Array.isArray(args.gpus)
           ? args.gpus.map(Number).filter((n: number) => Number.isInteger(n) && n >= 0)
           : tc?.gpus;
@@ -430,9 +439,9 @@ metric_name: {
           taskType: tc?.taskType ?? 'sft',
           tuner: tc?.tuner ?? 'lora',
           params,
-          ...(gpus?.length ? { gpus } : {}),
-          ...(gpuCount ? { gpuCount } : {}),
-          ...(rayAddress ? { rayAddress } : {}),
+          ...(!remote && gpus?.length ? { gpus } : {}),
+          ...(!remote && gpuCount ? { gpuCount } : {}),
+          ...(!remote && rayAddress ? { rayAddress } : {}),
           ...(tc?.plugins?.length ? { plugins: tc.plugins } : {}),
         });
         /* Attached to the Auto Research record: existing entries returned as-is + this one */

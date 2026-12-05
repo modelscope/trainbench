@@ -1252,6 +1252,7 @@ export const zh = {
   'wf.upgradeFailed': '升级服务失败：{detail}',
   'wf.upgradePendingRun': '旧版图需先完成升级确认才能运行',
   'wf.saveFlow': '保存',
+  'wf.untitledFlow': '未命名编排',
   'wf.flowNamePh': '实验名称',
   'wf.noActiveRun': '当前没有在途的运行，无法执行该操作（刷新后需重新发起一次运行）',
   'wf.flowRunning': '该实验的会话正在运行',

@@ -2,7 +2,7 @@
 
 import { streamChat, type ChatMessage, type DeltaParts, type ToolCall } from '../api/models';
 import { MAX_TOOL_ROUNDS } from './builtin';
-import { CONTEXT_RESERVE_TOKENS, DEFAULT_CONTEXT_TOKENS, estimateTokens, recordPromptTokens } from './history';
+import { contextReserveTokens, DEFAULT_CONTEXT_TOKENS, estimateTokens, recordPromptTokens } from './history';
 import { executeToolCall, toolSchemas, type AgentTool, type ToolContext } from './tools';
 import { tStatic } from '../i18n/static';
 
@@ -43,7 +43,7 @@ export interface AgentLoopOptions {
 }
 
 /* Default hard budget of the single-turn history = context - output reserve, same source as the compressHistory threshold (context - output reserve): compression fits the conversation under 'system + conversation <= this value', and the budget is judged against the same ceiling - otherwise near the compression ceiling (before triggering compression) every round exceeds budget and every round sends truncation notices, cutting exactly the tool results the real context could hold. The caller passes the context-length setting (context - output reserve); the default serves callers without one */
-const DEFAULT_HISTORY_BUDGET_TOKENS = DEFAULT_CONTEXT_TOKENS - CONTEXT_RESERVE_TOKENS;
+const DEFAULT_HISTORY_BUDGET_TOKENS = DEFAULT_CONTEXT_TOKENS - contextReserveTokens(DEFAULT_CONTEXT_TOKENS);
 /** Trigger granularity of budget truncation: tool results shorter than this are not worth truncating (little would be saved) */
 const TRIM_MIN_CHARS = 2000;
 
@@ -51,12 +51,13 @@ const TRIM_MIN_CHARS = 2000;
 function trimHistoryForBudget(
   history: ChatMessage[],
   budgetTokens: number,
+  model: string,
   notice: (text: string) => void,
 ): ChatMessage[] {
-  if (estimateTokens(history) <= budgetTokens) return history;
+  if (estimateTokens(history, model) <= budgetTokens) return history;
   const out = history.map((m) => ({ ...m }));
   let trimmed = 0;
-  for (let i = 0; i < out.length && estimateTokens(out) > budgetTokens; i++) {
+  for (let i = 0; i < out.length && estimateTokens(out, model) > budgetTokens; i++) {
     const m = out[i];
     /* Already-truncated results are not truncated again (head/tail of head/tail would leave only the note). The legacy zh marker is still recognized so old persisted sessions are not re-trimmed. */
     if (m.role !== 'tool' || m.content.length <= TRIM_MIN_CHARS || m.content.includes('budget trim:') || m.content.includes('预算截短：')) continue;
@@ -85,7 +86,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<void> {
 
   for (let round = 0; round <= maxRounds; round++) {
     if (opts.signal?.aborted) break;
-    history = trimHistoryForBudget(history, budgetTokens, (t) => events.onNotice?.(t));
+    history = trimHistoryForBudget(history, budgetTokens, model, (t) => events.onNotice?.(t));
     /* The body actually sent this round: the usage sample must be compared against exactly what went out (trimming changes it) */
     const sent = history;
     events.onAssistantStart();
@@ -118,7 +119,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<void> {
         toolCalls = r.toolCalls;
         finishReason = r.finishReason;
         /* Calibrate the estimate with the server's real prompt_tokens; absent usage (older/strict upstreams) leaves the estimate untouched */
-        recordPromptTokens(r.promptTokens, estimateTokens(sent));
+        recordPromptTokens(model, r.promptTokens, estimateTokens(sent, model));
         if (
           finishReason === 'length' &&
           !toolCalls.length &&

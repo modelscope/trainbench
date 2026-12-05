@@ -12,3 +12,18 @@ export function apiBase(): string {
   const port = (globalThis as { __TRAINBENCH_PORT__?: number }).__TRAINBENCH_PORT__ ?? 5180;
   return `http://127.0.0.1:${port}`;
 }
+
+/* Session token of the current browser tab, registered by the settings provider. Endpoints that act on behalf of the visitor (research, training, eval) send it so the server can attribute the call to that visitor. Server-side tool calls leave it empty: the vite fetch wrapper attaches the token of the running turn instead. */
+let sessionToken = '';
+export function setSessionToken(token: string | null | undefined): void {
+  sessionToken = (token ?? '').trim();
+}
+
+/** fetch with the session token header attached (same ASCII whitelist as sessionKeyHeader) */
+export function apiFetch(input: string, init?: RequestInit): Promise<Response> {
+  const key = sessionKeyHeader(sessionToken)['x-swift-api-key'];
+  if (!key) return fetch(input, init);
+  const headers = new Headers(init?.headers ?? {});
+  if (!headers.has('x-swift-api-key')) headers.set('x-swift-api-key', key);
+  return fetch(input, { ...init, headers });
+}

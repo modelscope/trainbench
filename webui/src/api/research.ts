@@ -2,7 +2,7 @@
 
 /** TrainBench backend client for Research sessions. The backend is a vite middleware (~/.trainbench/research.json persistence + watcher state transitions + event queue). Events are take-and-delete: the chat page polls with consume=1 and injects the result as a synthetic message to wake the main model; events queue up server-side while the page is closed and are delivered at once on return. */
 
-import { apiBase } from './base';
+import { apiBase, apiFetch } from './base';
 import type { MessageKey } from '../i18n/static';
 import { tStatic } from '../i18n/static';
 
@@ -97,13 +97,13 @@ export interface ResearchSession {
 export type ResearchSummary = Omit<ResearchSession, 'events' | 'eventLog'>;
 
 export async function listResearch(): Promise<ResearchSummary[]> {
-  const res = await fetch(apiBase() + '/api/research');
+  const res = await apiFetch(apiBase() + '/api/research');
   if (!res.ok) throw new Error(tStatic('api.loadResearchListFailed', { status: res.status }));
   return (await res.json()).sessions;
 }
 
 export async function getResearch(id: string): Promise<ResearchSession> {
-  const res = await fetch(`${apiBase()}/api/research/${encodeURIComponent(id)}`);
+  const res = await apiFetch(`${apiBase()}/api/research/${encodeURIComponent(id)}`);
   if (!res.ok) throw new Error((await res.json()).error ?? tStatic('api.loadFailed'));
   return (await res.json()).session;
 }
@@ -125,7 +125,7 @@ export async function createResearch(input: {
   budget: { maxIterations: number };
   trainConfig?: ResearchTrainConfig;
 }): Promise<ResearchSession> {
-  const res = await fetch(apiBase() + '/api/research', {
+  const res = await apiFetch(apiBase() + '/api/research', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
@@ -153,7 +153,7 @@ export async function updateResearch(
   /* scriptSaveHint: the terminal-state save reminder instruction returned by the server on a non-terminal -> done/escalated transition when the research has attached scripts (model-driven research does not close out through watcher events, so the update_research receipt is the only delivery channel); optional for the caller to consume. */
   opts?: { onScriptSaveHint?: (hint: string) => void },
 ): Promise<ResearchSession> {
-  const res = await fetch(`${apiBase()}/api/research/${encodeURIComponent(id)}`, {
+  const res = await apiFetch(`${apiBase()}/api/research/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
@@ -168,19 +168,19 @@ export async function updateResearch(
 export async function consumeResearchEvents(
   id: string,
 ): Promise<Array<{ at: string; kind: string; text: string }>> {
-  const res = await fetch(`${apiBase()}/api/research/${encodeURIComponent(id)}/events?consume=1`);
+  const res = await apiFetch(`${apiBase()}/api/research/${encodeURIComponent(id)}/events?consume=1`);
   if (!res.ok) throw new Error(tStatic('api.readEventsFailed', { status: res.status }));
   return (await res.json()).events;
 }
 
 /** Stop a research session: only detaches the watcher; does not stop training/eval (use their task pages) */
 export async function stopResearch(id: string): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/research/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  const res = await apiFetch(`${apiBase()}/api/research/${encodeURIComponent(id)}`, { method: 'DELETE' });
   if (!res.ok) throw new Error(tStatic('api.stopFailed', { status: res.status }));
 }
 
 /** Delete a research session (hard delete): the archive entry and the session's own data directory (research/<id>/) are removed together */
 export async function deleteResearch(id: string): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/research/${encodeURIComponent(id)}?purge=1`, { method: 'DELETE' });
+  const res = await apiFetch(`${apiBase()}/api/research/${encodeURIComponent(id)}?purge=1`, { method: 'DELETE' });
   if (!res.ok) throw new Error(tStatic('api.deleteFailed', { status: res.status }));
 }

@@ -29,6 +29,8 @@ export interface TurnSubmitPayload {
   sampling?: { temperature?: number; topP?: number; maxTokens?: number; adapterUri?: string };
   /** Context window assumed for the conversation (the context-length setting): the engine compresses and truncates the history against it */
   contextTokens?: number;
+  /** UI language of the page: the engine's user-facing copy (approval cards, notices, shell reasons) follows it */
+  uiLocale?: 'zh' | 'en';
   /** Session token for demo mode (MS default model; required when models.json has no key) */
   apiKey?: string;
   /** Master approval bypass (config popover): the engine skips all approvals for the turn with the same semantics */

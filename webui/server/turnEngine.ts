@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import type { AgentTool, ToolContext } from '../src/agent/tools';
 import type { ChatMessage, ToolCall } from '../src/api/models';
 import { runAgentLoop } from '../src/agent/runAgentLoop';
-import { compressHistory, estimateTokens, setSummaryStorage, CONTEXT_RESERVE_TOKENS, type SummaryStorage } from '../src/agent/history';
+import { compressHistory, estimateTokens, setSummaryStorage, contextReserveTokens, type SummaryStorage } from '../src/agent/history';
 import {
   WORKBENCH_GUIDE,
   envInfoTool,
@@ -22,6 +22,7 @@ import { RESEARCH_GUIDE, researchTools } from '../src/agent/researchTools';
 import { HOME_SYSTEM, homeTools, moduleTaskTools, type CreatedLink } from '../src/agent/taskTools';
 import { listSkills, buildSkillsSystem } from '../src/api/skills';
 import { replyLanguageSystem, setCurrentLocale } from '../src/i18n/static';
+import { withVisitorKey } from './visitorContext';
 
 /** Execution-plane dependencies injected by vite.config.ts (avoids importing the config file here) */
 export interface TurnEngineDeps {
@@ -34,7 +35,9 @@ export interface TurnEngineDeps {
   /** Custom remote models in models.json (headless runs require both baseUrl and apiKey) */
   loadModel(modelId: string): { baseUrl?: string; apiKey?: string } | undefined;
   /** Chat sampling defaults from machine-level preferences (trainbench-settings.json chatDefaults) */
-  chatDefaults(): { temperature?: number; topP?: number; maxTokens?: number };
+  chatDefaults(): { temperature?: number; topP?: number };
+  /* Exhibition mode: the runtime machine is shared by visitors and the machine-side write tools stay out of the turn */
+  isExpo(): boolean;
   /** Context window assumed for a conversation when the page passes none (wakeup turns): the context-length setting */
   contextTokens(): number;
   /** UI locale from machine-level preferences (trainbench-settings.json locale): reply-language instructions for wakeup turns are generated from it */
@@ -78,6 +81,8 @@ export interface TurnSubmit {
   sampling?: { temperature?: number; topP?: number; maxTokens?: number; adapterUri?: string };
   /** Context window assumed for the conversation (the context-length setting of the page) */
   contextTokens?: number;
+  /** UI language of the submitting page: the engine's user-facing copy (approval cards, notices) follows it; in expo the machine preference is not the visitor's */
+  uiLocale?: 'zh' | 'en';
   /** Conversation token for demo mode (MS default model; required when models.json has no key) */
   apiKey?: string;
   /** Page bypass-approval switch: the engine approves every approval in that turn with the same semantics (wakeup turns unaffected) */
@@ -115,8 +120,8 @@ export interface TurnApproval {
 export interface TurnEngineHandle {
   /** Page-submitted turn: rejected as a whole if any column is running (the page button already has a streaming guard) */
   submitTurn(conv: string, req: TurnSubmit): { turnId: string } | { error: string };
-  /** Wakeup turn (research/script events): takes the lock in a synchronous section; prepare consumes the event and synthesizes the message inside the lock. Returns false = the column is running and the event was not consumed (the caller retries next tick). */
-  runWakeupTurn(conv: string, model: string, prepare: () => Promise<string>): boolean;
+  /** Wakeup turn (research/script events): takes the lock in a synchronous section; prepare consumes the event and synthesizes the message inside the lock. Returns false = the column is running and the event was not consumed (the caller retries next tick). apiKey is the visitor's conversation token (exhibition mode: the token lives in the browser, so the server holds the last one per conversation). */
+  runWakeupTurn(conv: string, model: string, prepare: () => Promise<string>, apiKey?: string): boolean;
   /** SSE subscription: returns an unsubscribe function */
   subscribe(conv: string, fn: (ev: TurnEvent) => void): () => void;
   /** True while the column is running (including approval suspension): shared by submit rejection and page button state */
@@ -154,6 +159,21 @@ interface ApprovalsFile {
   pending: TurnApproval[];
 }
 
+/** Tools the exhibition mode leaves out: each one runs commands, writes files or starts scripts on the shared runtime machine, where the approval card is answered by the visitor themselves */
+const EXPO_HIDDEN_TOOLS = new Set(['shell', 'write_file', 'edit_file', 'run_script']);
+/* Research tools the exhibition mode leaves out: they deploy or export weights on the shared machine, or install a script component that can only be run by the (also removed) run_script */
+const EXPO_HIDDEN_RESEARCH_TOOLS = new Set(['deploy_checkpoint', 'export_checkpoint', 'install_challenger']);
+
+/* Exhibition-mode boundaries, injected into every turn: the runtime machine is shared, so nothing runs or is written on it, training goes to the remote twinkle-server and scoring goes through the same gateway. Without this the model promises script-based scoring or data generation that no longer exists. */
+const EXPO_LIMITS = [
+  '## Exhibition mode limits (this runtime machine is shared by many visitors)',
+  '- No shell, no file writes, no scripts: shell / write_file / edit_file / run_script are not mounted, and neither are deploy_checkpoint / export_checkpoint / install_challenger.',
+  '- Training runs on the remote twinkle-server only: start_train must pass remote=true (LoRA on a resident base model), and datasets must be hub ids - a local path on this machine belongs to someone else and is rejected.',
+  '- Scoring runs on the same remote gateway: the metric must be an evalscope benchmark from the registry (metric_kind=evalscope). Custom scoring (metric_kind=custom) is unavailable because it needs a scoring script, and evaluation timing must be checkpoint.',
+  '- Data preparation by script is unavailable: iterations can only differ in training knobs, the hub dataset and the base model. Say this plainly instead of promising a data-generation step.',
+  '- Wrap-up: report the remote checkpoint URI (twinkle://...) and the per-round scores; deployment and export are not available here.',
+].join('\n');
+
 /* Tool registry: the page requests tools by name (building a tool needs execution-plane params like conv/model). 'task:<module>' covers the module task tools used by each business page's assistant; the pending-create channels of 'search_models' and 'home' are passed in by the engine (onPendingCreate, see hangPageTool in createTurnEngine). */
 function buildTools(
   names: string[],
@@ -162,6 +182,7 @@ function buildTools(
   model: string,
   userRequest: string,
   onPendingCreate: (link: CreatedLink) => Promise<string>,
+  expo: boolean,
 ): AgentTool[] {
   const out: AgentTool[] = [];
   for (const name of names) {
@@ -170,8 +191,14 @@ function buildTools(
     else if (name === 'search_models') out.push(searchModelsTool());
     else if (name === 'env_info') out.push(envInfoTool());
     else if (name === 'read_swift_source') out.push(readSwiftSourceTool());
-    else if (name === 'workspace') out.push(...workspaceTools(conv, bucket));
-    else if (name === 'research') out.push(...researchTools(conv, bucket));
+    else if (name === 'workspace') {
+      const ws = workspaceTools(conv, bucket);
+      out.push(...(expo ? ws.filter((tool) => !EXPO_HIDDEN_TOOLS.has(tool.schema.function.name)) : ws));
+    }
+    else if (name === 'research') {
+      const rs = researchTools(conv, bucket);
+      out.push(...(expo ? rs.filter((tool) => !EXPO_HIDDEN_RESEARCH_TOOLS.has(tool.schema.function.name)) : rs));
+    }
     else if (name === 'web') out.push(webSearchTool());
     else if (name === 'home') out.push(...homeTools({ userRequest, conv, model: bucket, onPendingCreate }));
     else if (name.startsWith('task:')) out.push(...moduleTaskTools(name.slice(5) as 'train' | 'eval' | 'export' | 'deploy' | 'script'));
@@ -372,6 +399,8 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
   sampling?: { temperature?: number; topP?: number; maxTokens?: number; adapterUri?: string };
   /** Context window assumed for the conversation; wakeup turns leave it out and read the machine-level setting */
   contextTokens?: number;
+      /** UI language of the page (the machine preference is not the visitor's in expo); wakeup turns leave it out */
+      uiLocale?: 'zh' | 'en';
       /** Page-submitted turns can be aborted by the stop button; wakeup turns are not page-controlled */
       abortable?: AbortController;
       /** Conversation token carried by the page (MS default model; required when models.json has no key) */
@@ -384,8 +413,8 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
       bucketKey?: string;
     },
   ): Promise<void> => {
-    /* Sync the static locale mirror to the machine UI language: agent tools, approval cards and notices run here (server-side) and read tStatic, which otherwise stays zh. Page turns get their reply-language directive from the client-built system array; this mirror covers the user-facing copy produced inside the loop. */
-    setCurrentLocale(deps.uiLocale());
+    /* Sync the static locale mirror to the UI language of this turn: agent tools, approval cards and notices run here (server-side) and read tStatic, which otherwise stays zh. Page turns get their reply-language directive from the client-built system array; this mirror covers the user-facing copy produced inside the loop. The page's language wins over the machine preference (in expo they are not the same visitor's). */
+    setCurrentLocale(opts.uiLocale ?? deps.uiLocale());
     const bucket = opts.bucketKey ?? model;
     const key = `${conv}\u0000${bucket}`;
     const turnId = opts.ownedTurnId ?? randomUUID();
@@ -402,13 +431,17 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
       }
       const dialogue = [...bucketHistory, opts.userMsg];
       const contextTokens = opts.contextTokens ?? deps.contextTokens();
+      /* Exhibition limits ride on every turn's system block (page turns assemble theirs in the browser, wakeup turns here) */
+      const systemBlocks: ChatMessage[] = deps.isExpo()
+        ? [...opts.system, { role: 'system', content: EXPO_LIMITS }]
+        : opts.system;
       const compressed = await compressHistory({
         convId: conv,
         modelId: bucket,
         dialogue,
         ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
         /* The fixed system (guides/skills docs) shares the context budget with the conversation: the threshold must subtract it */
-        reservedTokens: estimateTokens(opts.system),
+        reservedTokens: estimateTokens(systemBlocks, bucket),
         contextTokens,
       });
       if (!isCurrent()) {
@@ -416,7 +449,7 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
         notifySevered(conv, model);
         return;
       }
-      const history: ChatMessage[] = [...opts.system, ...compressed];
+      const history: ChatMessage[] = [...systemBlocks, ...compressed];
       appendTurn(conv, bucket, opts.userMsg);
       /* The wakeup turn's synthesized user message appears live in the open page's view (page turns append locally already; the SSE side dedups) */
       broadcast({ type: 'user', conv, model, message: opts.userMsg });
@@ -451,7 +484,7 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
         },
         sampling: opts.sampling ?? deps.chatDefaults(),
         /* The single-turn budget shares the ceiling of the compression threshold */
-        historyBudgetTokens: contextTokens - CONTEXT_RESERVE_TOKENS,
+        historyBudgetTokens: contextTokens - contextReserveTokens(contextTokens),
         ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
         ...(opts.abortable ? { signal: opts.abortable.signal } : {}),
         events: {
@@ -530,25 +563,26 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
       for (const m of req.models) {
         const bucket = bucketKeyOf(m, req.singleStream);
         const abortable = new AbortController();
-        void runTurnCore(conv, m, {
+        void withVisitorKey(req.apiKey ?? '', () => runTurnCore(conv, m, {
           userMsg: { role: 'user', content: req.text, ...(req.images?.length ? { images: req.images } : {}) },
           system: req.system.map((content) => ({ role: 'system' as const, content })),
           tools: [
-            ...buildTools(req.tools, conv, bucket, m, req.text, (link) => hangPageTool(conv, bucket, m, 'create_link', link)),
+            ...buildTools(req.tools, conv, bucket, m, req.text, (link) => hangPageTool(conv, bucket, m, 'create_link', link), deps.isExpo()),
             ...(req.pageTools?.length ? buildPageTools(req.pageTools, conv, bucket, m) : []),
           ],
           label: 'page',
           sampling: req.sampling,
           contextTokens: req.contextTokens,
+          ...(req.uiLocale ? { uiLocale: req.uiLocale } : {}),
           abortable,
           bucketKey: bucket,
           ...(req.apiKey ? { apiKey: req.apiKey } : {}),
           ...(req.noApproval ? { bypassApproval: true } : {}),
-        });
+        }));
       }
       return { turnId };
     },
-    runWakeupTurn(conv, model, prepare) {
+    runWakeupTurn(conv, model, prepare, apiKey) {
       /* The lock is acquired in a synchronous section: event consumption (prepare has an await inside) and skills assembly happen after acquiring - during the assembly window page submits are rejected as running, so there is no 'idle at check, double write at execution'. prepare is only called after the lock is acquired: a false return means the event was not taken (the caller retries next tick), so wakeup events are never lost. */
       /* Wakeup turns carry no submit flag: if the conversation already has a '*' bucket (assistant single stream), continue in it instead of splitting a new bucket */
       const singleBucket = deps.readTurns(conv, SINGLE_STREAM_BUCKET);
@@ -581,7 +615,7 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
           /* Skill registry unreachable: skip injection; the read_skill tool still works */
         }
         if (!isCurrent()) return; /* Epoch bump: the lock dies with the old instance's closure; the new instance has an independent Map */
-        await runTurnCore(conv, model, {
+        await withVisitorKey(apiKey ?? '', () => runTurnCore(conv, model, {
           userMsg: { role: 'user', content: text },
           system: [
             /* Reply language follows the UI locale (read live from machine preferences); wakeup turns have no page-side assembly, so the instruction is added here */
@@ -600,11 +634,13 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
             text,
             /* create_* in wakeup turns also goes through suspension: the page replays the button on return and the model waits for the user's decision */
             (link) => hangPageTool(conv, bucket, model, 'create_link', link),
+            deps.isExpo(),
           ),
           label: 'wakeup',
           ownedTurnId: turnId,
           bucketKey: bucket,
-        });
+          ...(apiKey ? { apiKey } : {}),
+        }));
       })();
       return true;
     },

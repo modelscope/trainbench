@@ -3,12 +3,14 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { migrateSystemPrompts, PRESET_SYSTEM_PROMPTS, type SystemPromptsState } from '@/store/systemPrompts';
 import { defaultColorSchemes, normalizeColorSchemes, type ColorSchemes } from '@/theme/palettes';
+import { setFlowsExpoMode } from '@/api/flows';
+import { setSessionToken } from '@/api/base';
 
 /** Global preferences. The first global state in the project—before it every bit of state was a page's own useState. Reason: the tips toggle is changed on the settings page but takes effect in the footbar, far apart in the component tree. Persisted machine-side (~/.trainbench/trainbench-settings.json, same directory as models.json), read and written in full via /api/settings, so preferences survive stopping TrainBench or switching browsers, which localStorage can't guarantee. Writes are optimistic: change locally, debounced POST; a server write failure only affects the next startup read, no rollback. Exception in expo mode (shared machine): the machine-side file is a shared surface, so this state lives in the tab's sessionStorage—starts from defaults, survives a refresh, vanishes when the tab closes, no POST ever sent (the server also returns 403 for POST as a second guard) */
 
 /** Sampling params sent with every chat request, and the context budget of the chat history */
-/** Context budget of the chat history, in tokens. Rolling summary and in-turn truncation judge by it; it must not exceed the real window of the chosen model */
-export const CONTEXT_LENGTHS = [100_000, 200_000, 400_000, 1_000_000] as const;
+/** Context budget of the chat history, in tokens. Rolling summary and in-turn truncation judge by it; it must not exceed the real window of the chosen model. The two small tiers exist for models with a short window: the default (100K) already exceeds them, and their long conversations would otherwise be rejected by the upstream on every turn without ever triggering compression */
+export const CONTEXT_LENGTHS = [32_000, 64_000, 100_000, 200_000, 400_000, 1_000_000] as const;
 export type ContextLength = (typeof CONTEXT_LENGTHS)[number];
 
 export interface ChatDefaults {
@@ -119,6 +121,8 @@ interface SettingsCtx {
   settings: Settings;
   /** Change one field; for nested updates a function receives the latest sub-object to avoid consecutive operations overwriting each other */
   update: <K extends keyof Settings>(key: K, value: Settings[K] | ((previous: Settings[K]) => Settings[K])) => void;
+  /** Clear a stored credential (msToken / hfToken / serverApiKey). An empty or masked value would keep the stored one server-side, so clearing is its own explicit signal */
+  clearCredential: (key: 'msToken' | 'hfToken' | 'serverApiKey') => void;
   /** Restore defaults (including the prompt library back to presets) */
   reset: () => void;
   /** Whether server settings are loaded (ChatPage uses it for a one-time default sync) */
@@ -150,6 +154,8 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       } catch {
         /* Unreadable: fall back to normal */
       }
+      /* Relay the mode to the api layer: flows persistence branches on it (expo keeps experiments in this browser's localStorage instead of the machine-side file) */
+      setFlowsExpoMode(m === 'expo');
       if (!cancelled) setMode(m);
     })();
     return () => {
@@ -211,6 +217,11 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     }
   }, [settings, loaded, mode]);
 
+  /* Relay the visitor's token to the api layer: research / training / eval calls made by this tab carry it, so the server attributes them to this visitor. Normal mode sends nothing (machine-side credentials) */
+  useEffect(() => {
+    setSessionToken(mode === 'expo' ? settings.msToken : '');
+  }, [settings.msToken, mode]);
+
   /* Debounced write-back to the server: slider-like controls fire many updates in a row and per-update POSTs would overwhelm the middleware */
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
@@ -239,9 +250,25 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const reset = useCallback(() => setSettings({ ...DEFAULTS, colorSchemes: defaultColorSchemes() }), []);
   const dismissTips = useCallback(() => setTipsDismissed(true), []);
 
+  /* Expo keeps credentials in the tab: clearing is a plain state change. Normal mode: the server keeps a stored credential behind an empty or masked field, so the clear travels as an explicit `false` in its own request; the later debounced save of the whole settings then finds nothing stored and stays consistent */
+  const clearCredential = useCallback(
+    (key: 'msToken' | 'hfToken' | 'serverApiKey') => {
+      setSettings((s) => ({ ...s, [key]: key === 'serverApiKey' ? null : '' }));
+      if (mode === 'expo') return;
+      fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...settings, [key]: false }),
+      }).catch(() => {
+        /* Write failed: shown as cleared for this session only; the next start reads the stored value back */
+      });
+    },
+    [settings, mode],
+  );
+
   const value = useMemo(
-    () => ({ settings, update, reset, loaded, tipsDismissed, dismissTips, mode: mode ?? 'normal' }),
-    [settings, update, reset, loaded, tipsDismissed, dismissTips, mode],
+    () => ({ settings, update, clearCredential, reset, loaded, tipsDismissed, dismissTips, mode: mode ?? 'normal' }),
+    [settings, update, clearCredential, reset, loaded, tipsDismissed, dismissTips, mode],
   );
 
   /* Don't render the app shell before boot has probed the mode (one local request, avoids expo semantics flickering) */

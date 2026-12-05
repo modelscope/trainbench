@@ -2,7 +2,7 @@
 
 /** TrainBench backend client for eval tasks. The backend is the task executor of the vite dev server (see vite.config.ts): one eval task = model under test (models.json entry) x several datasets, run sequentially with swift eval in api mode (--eval_url points at the model's endpoint). Reports land in ~/.trainbench/eval/<id>/results.jsonl and are read back per dataset on completion. */
 
-import { apiBase } from './base';
+import { apiBase, apiFetch } from './base';
 import { tStatic } from '../i18n/static';
 
 /** One entry in the EvalScope dataset registry */
@@ -74,13 +74,13 @@ export interface EvalTaskInfo {
 
 /** EvalScope dataset registry (207 benchmarks, cached by the server) */
 export async function listEvalDatasets(): Promise<EvalDatasetInfo[]> {
-  const res = await fetch(apiBase() + '/api/eval/datasets');
+  const res = await apiFetch(apiBase() + '/api/eval/datasets');
   if (!res.ok) throw new Error((await res.json()).error ?? tStatic('api.readDatasetListFailed', { status: res.status }));
   return (await res.json()).datasets;
 }
 
 export async function listEvals(): Promise<EvalTaskInfo[]> {
-  const res = await fetch(apiBase() + '/api/eval');
+  const res = await apiFetch(apiBase() + '/api/eval');
   if (!res.ok) throw new Error(tStatic('api.loadEvalListFailed', { status: res.status }));
   return (await res.json()).tasks;
 }
@@ -96,7 +96,7 @@ export async function startEval(input: {
   /** Raw extra arguments typed into "will run" (split on whitespace and appended) */
   extraArgs?: string;
 }): Promise<string> {
-  const res = await fetch(apiBase() + '/api/eval', {
+  const res = await apiFetch(apiBase() + '/api/eval', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
@@ -106,13 +106,13 @@ export async function startEval(input: {
 }
 
 export async function stopEval(id: string): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/eval/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  const res = await apiFetch(`${apiBase()}/api/eval/${encodeURIComponent(id)}`, { method: 'DELETE' });
   if (!res.ok) throw new Error(tStatic('api.stopFailed', { status: res.status }));
 }
 
 /** Rename: only changes the display name in TrainBench; the task itself and result files are untouched */
 export async function renameEval(id: string, name: string): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/eval/${encodeURIComponent(id)}`, {
+  const res = await apiFetch(`${apiBase()}/api/eval/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name }),
@@ -121,7 +121,7 @@ export async function renameEval(id: string, name: string): Promise<void> {
 }
 
 export async function getEvalLog(id: string): Promise<string[]> {
-  const res = await fetch(`${apiBase()}/api/eval/${encodeURIComponent(id)}/log`);
+  const res = await apiFetch(`${apiBase()}/api/eval/${encodeURIComponent(id)}/log`);
   if (!res.ok) throw new Error(tStatic('api.readLogFailed', { status: res.status }));
   return (await res.json()).lines;
 }

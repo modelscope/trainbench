@@ -5,7 +5,7 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { fileURLToPath, URL } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve, sep, dirname, extname, relative } from 'node:path';
+import { join, resolve, sep, dirname, extname, relative, isAbsolute } from 'node:path';
 import { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { readFileSync, writeFileSync, appendFileSync, renameSync, rmSync, statfsSync, mkdirSync, existsSync, readdirSync, statSync, realpathSync, createReadStream, openSync, readSync, closeSync } from 'node:fs';
@@ -15,6 +15,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { connect, createServer } from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
 import { createTurnEngine, type TurnEngineHandle } from './server/turnEngine';
+import { currentVisitorKey } from './server/visitorContext';
 import { composeWakeupMessage, composeScriptWakeupMessage } from './src/agent/wakeup';
 import type { ChatMessage } from './src/api/models';
 import { tStatic } from './src/i18n/static';
@@ -186,7 +187,8 @@ const CHAT_TASKS = new Set(['text-generation', 'image-text-to-text']);
 const MS_MODEL_FAMILIES = ['deepseek', 'kimi', 'qwen'];
 const MS_DEFAULT_MODELS = 3;
 
-let msDefaultsCache: { at: number; key: string; models: MsModel[] } | null = null;
+/* One entry per credential hash: expo visitors each carry their own token, and a single slot would make them evict each other and re-probe on every message. Expired entries are dropped on write */
+const msDefaultsCache = new Map<string, { at: number; models: MsModel[] }>();
 const MS_DEFAULTS_TTL_MS = 5 * 60_000;
 
 /* Set of model ids currently available on the inference service (health check); ids=null means the list could not be fetched */
@@ -245,8 +247,9 @@ async function probeMsModel(model: string, apiKey: string): Promise<Probe> {
 /** Default home-page model list: PUT dolphin -> filter to chat-usable tasks -> health check (intersection with the inference service's /v1/models) -> with a token, one real chat request per candidate until three answer; the list is those three, sorted by id (without a token the first three available are, unprobed). Returns an empty list when dolphin is unreachable or no family matches; no hard-coded models are injected. Cached for a few minutes per token; the cache is empty at startup, so the first home-page load triggers a full check. */
 async function listMsDefaultModels(apiKey: string = ''): Promise<{ models: MsModel[]; default: string }> {
   const key = apiKey ? createHash('sha256').update(apiKey).digest('hex') : '';
-  if (msDefaultsCache && msDefaultsCache.key === key && Date.now() - msDefaultsCache.at < MS_DEFAULTS_TTL_MS) {
-    return { models: msDefaultsCache.models, default: msDefaultsCache.models[0]?.model ?? '' };
+  const cached = msDefaultsCache.get(key);
+  if (cached && Date.now() - cached.at < MS_DEFAULTS_TTL_MS) {
+    return { models: cached.models, default: cached.models[0]?.model ?? '' };
   }
   let picked: { model: string; label: string; index: number }[] = [];
   try {
@@ -306,7 +309,8 @@ async function listMsDefaultModels(apiKey: string = ''): Promise<{ models: MsMod
     picked = [];
   }
   const models: MsModel[] = picked.map(({ model, label }) => ({ model, label }));
-  msDefaultsCache = { at: Date.now(), key, models };
+  for (const [k, entry] of msDefaultsCache) if (Date.now() - entry.at >= MS_DEFAULTS_TTL_MS) msDefaultsCache.delete(k);
+  msDefaultsCache.set(key, { at: Date.now(), models });
   return { models, default: models[0]?.model ?? '' };
 }
 
@@ -960,18 +964,20 @@ async function grepFiles(
   relPath: string,
   maxResults: number,
   state: { matches: string[]; scanned: number; truncated: boolean; deadline: number },
+  skipDirs: readonly string[] = [],
 ): Promise<void> {
   if (state.matches.length >= maxResults || state.truncated) return;
   const abs = join(baseRoot, relPath);
   if (!existsSync(abs)) return;
   if (statSync(abs).isDirectory()) {
-    if (GREP_SKIP_DIRS.has(relPath.split(sep).pop() ?? '')) return;
+    const dirName = relPath.split(sep).pop() ?? '';
+    if (GREP_SKIP_DIRS.has(dirName) || skipDirs.includes(dirName)) return;
     for (const name of readdirSync(abs)) {
       if (state.scanned >= 3000 || Date.now() > state.deadline) {
         state.truncated = true;
         return;
       }
-      await grepFiles(re, baseRoot, join(relPath, name), maxResults, state);
+      await grepFiles(re, baseRoot, join(relPath, name), maxResults, state, skipDirs);
       if (state.matches.length >= maxResults) {
         state.truncated = true;
         return;
@@ -1211,6 +1217,10 @@ interface EvalTask {
   report?: { dataset: string; rows: unknown[] }[];
   /* Local direct-eval mode (used by the research watcher / agent): --model base + --adapters checkpoint, no server and no port. When set, the eval_url/api key path is bypassed. */
   local?: { model: string; adapters?: string[]; gpus?: number[] };
+  /* Gateway form: the model under test is an OpenAI-compatible endpoint the caller names, optionally with a twinkle:// LoRA adapter sent as adapter_uri. No models.json entry is involved, so a visitor can score their own remote checkpoint with their own token. */
+  remote?: { baseUrl: string; apiKey: string; model: string; adapterUri?: string };
+  /** Credential fingerprint that owns the task (exhibition mode filters the list by it) */
+  owner?: string;
   /** Plugin sources (--external_plugins), registered in plugins.json */
   plugins?: string[];
   /** Raw extra args typed into the will-run command field (tokenized and appended at each dataset spawn) */
@@ -1219,6 +1229,12 @@ interface EvalTask {
 }
 
 const evalTasks = new Map<string, EvalTask>();
+
+/* Requests in flight against a remote gateway per eval process (EvalScope's eval_num_proc). The default 16 is meant for a local endpoint; a shared remote service is kept at 4. */
+const REMOTE_EVAL_CONCURRENCY = 4;
+
+/* Last conversation token seen per conversation (exhibition mode keeps the token in the browser): a wakeup turn started by the watcher has no request of its own, so it reuses the token the page sent with that conversation's last turn. In memory only - after a restart the events stay queued until the visitor submits a turn again. */
+const convKeys = new Map<string, string>();
 
 function pushEvalLog(task: EvalTask, line: string): void {
   task.updatedAt = touchStamp();
@@ -1243,7 +1259,9 @@ function readEvalReport(file: string): { dataset: string; rows: unknown[] }[] {
 }
 
 function publicEvalTask(t: EvalTask) {
-  return publicOf(t);
+  const p = publicOf(t);
+  /* The gateway credential never leaves the server */
+  return p.remote ? { ...p, remote: { ...p.remote, apiKey: p.remote.apiKey ? MASK : '' } } : p;
 }
 
 /** EvalScope dataset registry (290 benchmarks): exported as JSON by spawning python once and cached in a module variable, since the registry is fixed per installed version. description is the first body paragraph after the Overview heading (max 400 chars); subsets lists a dataset's subsets (e.g. ceval's 52 subjects) and is passed down via eval_dataset_args as {dataset: {subset_list: [...]}} (the key must be subset_list; EvalScope silently drops unknown keys). */
@@ -1303,7 +1321,7 @@ function listEvalDatasets(): Promise<
 async function runEvalChain(task: EvalTask): Promise<void> {
   task.status = 'running';
   /* Local direct-eval mode bypasses models.json (no key, no url); api mode is unchanged */
-  const apiKey = task.local ? undefined : loadModels().find((m) => m.id === task.modelId)?.apiKey;
+  const apiKey = task.local ? undefined : task.remote ? task.remote.apiKey : loadModels().find((m) => m.id === task.modelId)?.apiKey;
   for (let i = 0; i < task.items.length; i++) {
     if (task.status !== 'running') return;
     const item = task.items[i];
@@ -1321,6 +1339,11 @@ async function runEvalChain(task: EvalTask): Promise<void> {
       ...(task.plugins?.length ? ['--external_plugins', ...task.plugins] : []),
       ...(item.limit ? ['--eval_limit', String(item.limit)] : []),
       ...(task.local || !apiKey ? [] : ['--eval_api_key', apiKey]),
+      /* Gateway form: the LoRA travels as adapter_uri in the request body (EvalScope passes generation_config.extra_body through the OpenAI client into the body top level, where twinkle-server reads it), and the request fan-out is kept small because the endpoint is a shared remote service */
+      ...(task.remote?.adapterUri
+        ? ['--eval_generation_config', JSON.stringify({ extra_body: { adapter_uri: task.remote.adapterUri } })]
+        : []),
+      ...(task.remote ? ['--eval_num_proc', String(REMOTE_EVAL_CONCURRENCY)] : []),
       ...splitExtraArgs(task.extraArgs ?? ''),
     ];
     pushEvalLog(
@@ -1364,7 +1387,10 @@ async function runEvalChain(task: EvalTask): Promise<void> {
   /* Reports of finished datasets are read back for any terminal state (including the part completed before a failure/stop) */
   task.report = readEvalReport(task.resultJsonl);
   const { proc: _proc, log: _log, ...evalSnapshot } = task;
-  recordHistory('eval', evalSnapshot as Record<string, unknown>);
+  /* The gateway credential never reaches history.json */
+  recordHistory('eval', (evalSnapshot.remote
+    ? { ...evalSnapshot, remote: { ...evalSnapshot.remote, apiKey: evalSnapshot.remote.apiKey ? MASK : '' } }
+    : evalSnapshot) as Record<string, unknown>);
 }
 
 /* Export task: one swift export subprocess (a combination of LoRA merge / quantization / hub push). Attached lifecycle like deploy/eval: TrainBench owns the subprocess and stopping means SIGTERM. Export is a bounded job, so exit 0 means done; the output directory is shallow-scanned into artifacts for the detail page. */
@@ -1535,6 +1561,8 @@ interface TrainTask {
   updatedAt?: string;
   /** Ring log (keeps the last 500 lines) */
   log: string[];
+  /** Credential fingerprint that owns the task (exhibition mode filters the list by it) */
+  owner?: string;
   /** Progress (tqdm frames) and metrics (loss lines) parsed from the training log */
   step?: number;
   totalSteps?: number;
@@ -1647,7 +1675,15 @@ function maskTrainArgs(args: string[]): string[] {
   return out;
 }
 function maskTrainParams(params: Record<string, string | number | boolean>): Record<string, string | number | boolean> {
-  return 'server_api_key' in params ? { ...params, server_api_key: '***' } : params;
+  /* An empty value means no key was given: shown as-is, only a real value is masked */
+  return params.server_api_key ? { ...params, server_api_key: '***' } : params;
+}
+
+/* Params allowed into a persisted research snapshot. In exhibition mode server_api_key is the visitor's token, which exists only in the browser: a snapshot carrying it writes the token to the shared machine's disk, and the next start_train reusing that snapshot would send the stale value instead of the current token. Normal mode keeps it (machine-side credential, reused across iterations). */
+function snapshotTrainParams<T extends Record<string, unknown>>(params: T): T {
+  if (launchMode() !== 'expo') return params;
+  const { server_api_key: _key, ...rest } = params;
+  return rest as T;
 }
 
 function pushTrainLog(task: TrainTask, line: string): void {
@@ -1925,7 +1961,8 @@ function fetchRemoteLoras(baseUrl: string, apiKey: string): Promise<RemoteLora[]
         ...(metadata.hub_revision ? { hubRevision: String(metadata.hub_revision) } : {}),
         checkpoints: lists[i].map((c) => ({ id: c.name, uri: c.path })),
       }];
-    }).filter((run) => run.checkpoints.length > 0);
+    /* A run with no checkpoint left on the server but with a pushed hub id still lists (the chat page offers the hub id) */
+    }).filter((run) => run.checkpoints.length > 0 || !!run.hubModelId);
   });
 }
 
@@ -2047,6 +2084,8 @@ function runTrainTask(task: TrainTask): void {
     } catch {
       /* Persist failure does not affect in-memory finalization */
     }
+    /* Every exit path drops the remote LoRA listing: a stopped run may already have saved checkpoints the list does not hold yet (1h cache otherwise) */
+    invalidateRemoteLoras();
     /* Exit caused by a stop (SIGTERM) is not a failure */
     if (task.status !== 'running') {
       writeTrainLineage(task);
@@ -2059,7 +2098,6 @@ function runTrainTask(task: TrainTask): void {
       task.status = 'failed';
       pushTrainLog(task, `[TrainBench] 训练失败 (exit ${code ?? -1})`);
     }
-    invalidateRemoteLoras();
     /* On terminal state, appends the produced checkpoint list to the lineage (used for resume) */
     writeTrainLineage(task);
   });
@@ -2197,6 +2235,8 @@ interface WorkflowSession {
   createdAtMs: number;
   /** Most recently committed resource declaration (local GPU picks / cluster address + GPU count): backfills the resource page when returning to the experiment */
   resource?: any;
+  /** The graph.json copy still carries the remote api key: set by the write, cleared once the session process has loaded the declaration (scrubbed on its first protocol line) */
+  secretOnDisk?: boolean;
 }
 
 /* The session registry is memory-only by design: a TrainBench restart terminates all orchestration runs, their child processes exit and GPUs are released (same semantics as stopping on the task page, user ruling). Browser refresh is not included: on page remount restoreSession reconnects in-flight runs by key. No disk-backed re-adoption. */
@@ -2227,6 +2267,22 @@ function workflowSessionAlive(s: WorkflowSession): boolean {
   const WORKFLOW_EVENT_LIMIT = 500;
 
   /* One stdout line: [workflow] {json} is an event/reply; anything else is noise and only enters the log ring */
+  /** Scrub the remote api key from the session's graph.json copy. The python side reads the declaration once at startup, so once the session has answered (its first protocol line) the copy is rewritten without the credential; also run on process close, so a bootstrap that died before answering leaves no key behind. A visitor's credential must not rest on a shared machine. */
+  function scrubSessionGraph(session: WorkflowSession): void {
+    if (!session.secretOnDisk) return;
+    session.secretOnDisk = false;
+    try {
+      const file = join(session.dir, 'graph.json');
+      const graph = JSON.parse(readFileSync(file, 'utf-8')) as { resource?: { server_api_key?: string } };
+      if (graph.resource?.server_api_key) {
+        graph.resource.server_api_key = '';
+        writeFileSync(file, JSON.stringify(graph, null, 2), 'utf-8');
+      }
+    } catch {
+      /* Unreadable copy: nothing left to scrub */
+    }
+  }
+
   function handleSessionLine(session: WorkflowSession, line: string): void {
     session.log.push(line);
     if (session.log.length > 500) session.log.splice(0, session.log.length - 500);
@@ -2285,6 +2341,8 @@ function workflowSessionAlive(s: WorkflowSession): boolean {
         || (ev.event === 'session' && session.state !== 'queued' && !session.requestId)) {
       if (typeof ev.state === 'string') session.state = ev.state;
     }
+    /* The session's first protocol line means the python side has loaded graph.json into memory: drop the remote key from the disk copy */
+    if (ev.event === 'session' && session.secretOnDisk) scrubSessionGraph(session);
   }
 
   /* Send one stdin command; request_id is derived from the sequence number and deduped by the session side */
@@ -2936,31 +2994,110 @@ interface ResearchSession {
   createdAt: string;
   /** Last activity time (refreshed on event push / state bookkeeping and transitions / rebinding maintenance; not refreshed by taking events); lists sort by it descending, falling back to createdAt */
   updatedAt?: string;
+  /** Credential fingerprint that owns the session (research/<owner>.json); 'machine' for normal mode */
+  owner?: string;
 }
 
-function researchFile(): string {
-  return join(swiftHome(), 'research.json');
+/** Visitor credential of a request: the x-swift-api-key header (exhibition mode keeps the token in the browser); '' means machine-side credentials. The display mask is never a credential. */
+function visitorKey(req: { headers: Record<string, string | string[] | undefined> }): string {
+  const raw = String(req.headers['x-swift-api-key'] ?? '').trim();
+  return raw === MASK ? '' : raw;
+}
+
+/* Research ledgers live in ~/.trainbench/research/<owner>.json, one file per credential fingerprint: a visitor's sessions are never written into another visitor's file, and the list endpoint serves one owner without touching the rest. 'machine' is the normal-mode owner (machine-side credentials). The token itself is never stored - only its fingerprint. */
+function researchOwnerOf(key: string): string {
+  const k = key.trim();
+  return k ? createHash('sha256').update(k).digest('hex').slice(0, 16) : 'machine';
+}
+
+function researchDir(): string {
+  return join(swiftHome(), 'research');
+}
+
+function researchFile(owner: string): string {
+  return join(researchDir(), `${owner}.json`);
 }
 
 function loadResearch(): ResearchSession[] {
-  const file = researchFile();
-  if (!existsSync(file)) return [];
+  const dir = researchDir();
+  let files: string[] = [];
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf-8')) as unknown;
-    return (Array.isArray(raw) ? raw : [])
-      .filter((s): s is ResearchSession => Boolean(s) && typeof (s as ResearchSession).id === 'string')
-      /* Older files have no eventLog (field added later): default to an empty array so readers need no null check */
-      .map((s) => ({ eventLog: [] as ResearchSession['eventLog'], ...s }));
+    files = readdirSync(dir).filter((f) => f.endsWith('.json'));
   } catch {
-    /* Bad file degrades to an empty list: a lost research ledger must not crash TrainBench */
+    /* No directory yet: no sessions */
     return [];
+  }
+  const out: ResearchSession[] = [];
+  for (const f of files) {
+    try {
+      const raw = JSON.parse(readFileSync(join(dir, f), 'utf-8')) as unknown;
+      for (const s of Array.isArray(raw) ? raw : []) {
+        if (!s || typeof (s as ResearchSession).id !== 'string') continue;
+        /* Older entries have no eventLog (field added later): default to an empty array so readers need no null check. The file name is the authority for ownership. */
+        out.push({ eventLog: [] as ResearchSession['eventLog'], ...(s as ResearchSession), owner: f.replace(/\.json$/, '') });
+      }
+    } catch {
+      /* One unreadable file must not hide the others: a lost research ledger must not crash TrainBench */
+    }
+  }
+  return out;
+}
+
+function saveResearch(sessions: ResearchSession[], owner = 'machine'): void {
+  const dir = researchDir();
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  const file = researchFile(owner);
+  if (!sessions.length) {
+    try {
+      rmSync(file, { force: true });
+    } catch {
+      /* Nothing to clean */
+    }
+    return;
+  }
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, JSON.stringify(sessions, null, 2));
+  renameSync(tmp, file);
+}
+
+/** One-time move of the single-file ledger (~/.trainbench/research.json) into the per-owner directory under 'machine'. */
+function migrateLegacyResearch(): void {
+  const legacy = join(swiftHome(), 'research.json');
+  if (!existsSync(legacy)) return;
+  try {
+    const raw = JSON.parse(readFileSync(legacy, 'utf-8')) as unknown;
+    const sessions = (Array.isArray(raw) ? raw : []).filter(
+      (s): s is ResearchSession => Boolean(s) && typeof (s as ResearchSession).id === 'string',
+    );
+    if (sessions.length) saveResearch(sessions, 'machine');
+    rmSync(legacy, { force: true });
+  } catch {
+    /* Unreadable legacy file: leave it in place; the directory store starts empty */
   }
 }
 
-function saveResearch(sessions: ResearchSession[]): void {
-  const home = swiftHome();
-  if (!existsSync(home)) mkdirSync(home, { recursive: true });
-  writeFileSync(researchFile(), JSON.stringify(sessions, null, 2));
+/** Research sessions this request may see: exhibition mode shows only the visitor's own (a foreign id answers 404, so ids cannot be probed); normal mode shows all. */
+function researchVisible(req: { headers: Record<string, string | string[] | undefined> }): (s: ResearchSession) => boolean {
+  if (launchMode() !== 'expo') return () => true;
+  const owner = researchOwnerOf(visitorKey(req));
+  return (s) => (s.owner ?? 'machine') === owner;
+}
+
+/** Whether this request may see a train/eval task with that owner: exhibition mode shows only the visitor's own (a foreign id answers 404, so ids cannot be probed); normal mode shows all. */
+function taskOwnedBy(req: { headers: Record<string, string | string[] | undefined> }, owner?: string): boolean {
+  if (launchMode() !== 'expo') return true;
+  return (owner ?? 'machine') === researchOwnerOf(visitorKey(req));
+}
+
+/** A dataset reference that resolves on this machine (absolute or relative path, ~, or an existing file under the task cwd) rather than a hub id. */
+function isLocalDatasetRef(name: string): boolean {
+  if (!name || name.includes('://')) return false;
+  if (isAbsolute(name) || name.startsWith('.') || name.startsWith('~') || name.startsWith('/')) return true;
+  try {
+    return existsSync(join(taskCwd(), name));
+  } catch {
+    return false;
+  }
 }
 
 /* Serialized read-modify-write: the watcher (every 2s) and PATCH share one promise chain to avoid interleaved overwrites; every step rereads the file before writing. */
@@ -2978,7 +3115,9 @@ function mutateResearch(
     if (!s) return null;
     fn(s);
     if (options.touch !== false) s.updatedAt = researchNow();
-    saveResearch(sessions);
+    /* Only the owner's file is rewritten: another visitor's ledger is never touched */
+    const owner = s.owner ?? 'machine';
+    saveResearch(sessions.filter((x) => (x.owner ?? 'machine') === owner), owner);
     return s;
   };
   const next = researchWriteChain.then(run, run);
@@ -3162,8 +3301,13 @@ function parseDuringEvalScores(log: string[], metricName: string): Array<{ step:
   return out;
 }
 
-/** Local direct eval for research: base + adapter spawn swift eval directly, no server and no port */
-function startResearchEval(session: ResearchSession, adapters: string, gpus?: number[]): string {
+/* Research evaluation launch. Local form: base + adapter spawn swift eval directly (no server, no port). Gateway form (remote set): the checkpoint is a twinkle:// URI on the server, scored through the same gateway with adapter_uri. */
+function startResearchEval(
+  session: ResearchSession,
+  adapters: string,
+  gpus?: number[],
+  remote?: { baseUrl: string; apiKey: string; model: string; adapterUri: string },
+): string {
   const id = `eval-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const dir = join(swiftHome(), 'eval', id);
   mkdirSync(dir, { recursive: true });
@@ -3174,8 +3318,8 @@ function startResearchEval(session: ResearchSession, adapters: string, gpus?: nu
     id,
     modelId: `research:${session.id}`,
     name: `研究 ${session.id.slice(-6)} · ${parsed.name}${parsed.subset ? ` (${parsed.subset})` : ''}`,
-    model: session.baseModel,
-    baseUrl: '',
+    model: remote?.model || session.baseModel,
+    baseUrl: remote ? remote.baseUrl.replace(/\/+$/, '') : '',
     items: [
       {
         dataset: parsed.name,
@@ -3189,7 +3333,10 @@ function startResearchEval(session: ResearchSession, adapters: string, gpus?: nu
     log: [],
     outputDir: join(dir, 'output'),
     resultJsonl: join(dir, 'results.jsonl'),
-    local: { model: session.baseModel, adapters: [adapters], ...(gpus?.length ? { gpus } : {}) },
+    ...(remote
+      ? { remote: { baseUrl: remote.baseUrl.replace(/\/+$/, ''), apiKey: remote.apiKey, model: remote.model, adapterUri: remote.adapterUri } }
+      : { local: { model: session.baseModel, adapters: [adapters], ...(gpus?.length ? { gpus } : {}) } }),
+    ...(session.owner ? { owner: session.owner } : {}),
   };
   evalTasks.set(id, task);
   void runEvalChain(task);
@@ -3277,7 +3424,7 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
         taskType: task.taskType,
         tuner: task.tuner,
         /* Location keys (output_dir etc.) stay out of the snapshot - the executor rebuilds them on start_train reuse */
-        params: Object.fromEntries(Object.entries(task.params).filter(([k]) => !TRAIN_OWNED_KEYS.has(k))),
+        params: snapshotTrainParams(Object.fromEntries(Object.entries(task.params).filter(([k]) => !TRAIN_OWNED_KEYS.has(k)))),
         ...(task.gpus?.length ? { gpus: task.gpus } : {}),
         ...(task.gpuCount ? { gpuCount: task.gpuCount } : {}),
         ...(task.rayAddress ? { rayAddress: task.rayAddress } : {}),
@@ -3334,7 +3481,8 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
     }
     return;
   }
-  if (task.status === 'running' && session.evalPlan.mode === 'parallel') {
+  /* parallel needs a local card and locally enumerated checkpoints: a remote run has neither */
+  if (task.status === 'running' && session.evalPlan.mode === 'parallel' && task.params.mode !== 'remote') {
     /* parallel: start an eval in parallel when there is a new checkpoint and a free GPU (interim info; the decision still comes from the final eval) */
     const ckpts = listTrainCheckpoints(task.outputDir);
     const latest = ckpts[0];
@@ -3378,6 +3526,59 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
     const scores = parseDuringEvalScores(task.log, session.evalPlan.metric.metricName);
     const score = scores.length ? scores[scores.length - 1].score : null;
     await finalizeResearchIteration(session, it.index, score, '训练完成（训练中评测口径）');
+    return;
+  }
+  /* Remote form: the checkpoint lives on the server (twinkle:// URI) and is scored through the same gateway with adapter_uri - no local card, no local checkpoint directory */
+  if (task.params.mode === 'remote') {
+    const endpoint = effectiveRemoteEndpoint(task);
+    const block = async (text: string): Promise<void> => {
+      await pushResearchEvent(session.id, 'eval-blocked', text);
+      await mutateResearch(session.id, (s) => {
+        s.status = 'deciding';
+      });
+    };
+    if (!endpoint?.apiKey) {
+      await block(
+        `迭代 ${it.index} 训练完成，但远端评测缺少凭据（访客令牌只存在于浏览器，TrainBench 重启后即失效）。` +
+          '请让用户在该会话里再发一条消息以恢复凭据，然后手动重评或重跑本轮。',
+      );
+      return;
+    }
+    if (!task.remoteRunId) {
+      await block(
+        `迭代 ${it.index} 训练完成，但日志里没有回显 server run id，无法枚举远端 checkpoint。读任务日志确认训练是否真的产出 adapter，再决定重评或重跑。`,
+      );
+      return;
+    }
+    let remoteCkpts: Array<{ name: string; path: string; mtimeMs: number }> = [];
+    try {
+      remoteCkpts = await serverTrainingCheckpoints(endpoint, task.remoteRunId);
+    } catch (e) {
+      await block(`迭代 ${it.index} 训练完成，但 server 侧 checkpoint 枚举失败：${String(e)}。确认凭据与服务地址后重试。`);
+      return;
+    }
+    const remoteLatest = remoteCkpts[0];
+    if (!remoteLatest) {
+      await block(`迭代 ${it.index} 训练完成，但 server 侧 run ${task.remoteRunId} 没有 checkpoint。检查 save 配置后决定重跑或上报用户。`);
+      return;
+    }
+    const remoteEvalId = startResearchEval(session, '', undefined, {
+      baseUrl: endpoint.baseUrl,
+      apiKey: endpoint.apiKey,
+      /* The gateway routes on the resident base model and applies the adapter from adapter_uri */
+      model: task.model || session.baseModel,
+      adapterUri: remoteLatest.path,
+    });
+    await mutateResearch(session.id, (s) => {
+      const target = s.iterations.find((x) => x.index === it.index);
+      if (target) target.evalTaskId = remoteEvalId;
+      s.status = 'evaluating';
+    });
+    await pushResearchEvent(
+      session.id,
+      'eval-started',
+      `迭代 ${it.index} 训练完成，已通过远端网关对 checkpoint ${remoteLatest.name}（${remoteLatest.path}）启动评测（${session.evalPlan.metric.dataset} · ${session.evalPlan.metric.metricName}）。评测完成会另行事件通知。`,
+    );
     return;
   }
   const ckpts = listTrainCheckpoints(task.outputDir);
@@ -4033,6 +4234,29 @@ function swiftApiPlugin(): Plugin {
     configureServer(server) {
       /* The single-instance lock comes before everything: the single-writer file surface must not let two TrainBench instances step on each other */
       acquireTrainbenchLock(server);
+      /* One-time move of the single-file research ledger into the per-owner directory */
+      migrateLegacyResearch();
+      /* Loopback calls made by agent tools carry the token of the turn that is running: the fetch wrapper reads the AsyncLocalStorage store and attaches it to requests aimed at this server only (a visitor's token never reaches a third-party endpoint). Installed once per process - a vite config restart reruns configureServer. */
+      const globals = globalThis as { __TRAINBENCH_FETCH_WRAPPED__?: boolean; __TRAINBENCH_PORT__?: number };
+      if (!globals.__TRAINBENCH_FETCH_WRAPPED__) {
+        globals.__TRAINBENCH_FETCH_WRAPPED__ = true;
+        const inner = globalThis.fetch;
+        globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+          const key = currentVisitorKey();
+          /* Non-ASCII tokens cannot travel in a header (fetch throws before the request leaves) */
+          if (!key || !/^[\x21-\x7e]+$/.test(key)) return inner(input, init);
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          const port = globals.__TRAINBENCH_PORT__ ?? 5180;
+          if (!url.startsWith(`http://127.0.0.1:${port}`) && !url.startsWith(`http://localhost:${port}`)) {
+            return inner(input, init);
+          }
+          const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+          /* An explicit header (the turn's own token) wins: the wrapper only fills the gap */
+          if (headers.has('x-swift-api-key')) return inner(input, init);
+          headers.set('x-swift-api-key', key);
+          return input instanceof Request ? inner(new Request(input, { headers })) : inner(input, { ...init, headers });
+        }) as typeof fetch;
+      }
       /* Turn engine (single writer): the executor of conversation turns - both page submissions and event wakeups run through it, and only it writes the turns bucket in convs.json. Tool executors self-call the local HTTP via apiBase() (port injected into globalThis), the same execution surface as the browser. */
       const port = server.config.server.port;
       (globalThis as { __TRAINBENCH_PORT__?: number }).__TRAINBENCH_PORT__ = typeof port === 'number' ? port : 5180;
@@ -4064,7 +4288,13 @@ function swiftApiPlugin(): Plugin {
           writeConvs(chats, c.turns);
         },
         loadModel: (modelId) => loadModels().find((m) => m.id === modelId),
-        chatDefaults: () => (loadTrainbenchSettings() as { chatDefaults?: { temperature?: number; topP?: number; maxTokens?: number } }).chatDefaults ?? {},
+        /* Sampling defaults only: the reply-length cap left the settings page, and a maxTokens left in an old settings file must not keep capping the turns that no longer send the field */
+        chatDefaults: () => {
+          const d = (loadTrainbenchSettings() as { chatDefaults?: { temperature?: number; topP?: number } }).chatDefaults;
+          return { temperature: d?.temperature, topP: d?.topP };
+        },
+        /* Exhibition mode: the engine leaves out the machine-side write tools (shell, file writes, scripts) */
+        isExpo: () => launchMode() === 'expo',
         /* Context window for turns the page did not hand one (wakeup turns): the context-length setting, 100k class when unset */
         contextTokens: () => {
           const n = (loadTrainbenchSettings() as { chatDefaults?: { contextLength?: unknown } }).chatDefaults?.contextLength;
@@ -4115,7 +4345,9 @@ function swiftApiPlugin(): Plugin {
             if (!session.events?.length && !convEvents.get(session.convId)?.length) continue;
             if (engine.busyConv(session.convId)) continue;
             const m = loadModels().find((x) => x.id === session.modelId);
-            if (!m?.baseUrl || !m?.apiKey) continue; /* MS token models: events stay queued */
+            /* Exhibition mode: the model may exist only as an MS default id behind the visitor's token (no models.json entry), so that token is enough to run the turn */
+            const sessionKey = convKeys.get(session.convId);
+            if (!sessionKey && (!m?.baseUrl || !m?.apiKey)) continue; /* MS token models without a token: events stay queued */
             /* Taking events moves into prepare after the engine lock is acquired: in the race window between tick and page submit, events cannot be 'taken then dropped' (runWakeupTurn returning false = not taken, not run; events stay queued and retry next tick). */
             const accepted = engine.runWakeupTurn(session.convId, session.modelId, async () => {
               const researchEvents = session.events?.length ? await takeResearchEvents(session.id) : [];
@@ -4126,7 +4358,7 @@ function swiftApiPlugin(): Plugin {
                 ...(researchEvents.length ? [composeWakeupMessage(session, researchEvents)] : []),
                 ...(scriptEvents.length ? [composeScriptWakeupMessage(scriptEvents)] : []),
               ].join('\n\n');
-            });
+            }, sessionKey || undefined);
             if (accepted) handledConvs.add(session.convId);
           }
           /* Pending script events of non-research conversations (background scripts run by the model itself in a plain conversation): an event needs modelId to know which conversation to wake; old events without modelId stay queued. */
@@ -4137,13 +4369,14 @@ function swiftApiPlugin(): Plugin {
             if (!model) continue;
             if (engine.busy(conv, model)) continue;
             const m = loadModels().find((x) => x.id === model);
-            if (!m?.baseUrl || !m?.apiKey) continue;
+            const convKey = convKeys.get(conv);
+            if (!convKey && (!m?.baseUrl || !m?.apiKey)) continue;
             /* Events are taken inside the engine lock (same as above: failing to acquire the lock = events not taken, zero loss) */
             engine.runWakeupTurn(conv, model, () => {
               const scriptEvents = takeConvEvents(conv);
               console.log(`[turn] 唤醒 ${conv}（${scriptEvents.length} 脚本事件）`);
               return Promise.resolve(composeScriptWakeupMessage(scriptEvents));
-            });
+            }, convKey || undefined);
           }
         })();
       }, 5000);
@@ -4599,14 +4832,20 @@ function swiftApiPlugin(): Plugin {
           if (req.method === 'GET' && !seg0) {
             res.setHeader('Content-Type', 'application/json');
             /* Most recently updated first (same rule as the training list); falls back to startedAt */
-            const tasks = [...evalTasks.values()].sort((a, b) =>
-              (b.updatedAt ?? b.startedAt).localeCompare(a.updatedAt ?? a.startedAt),
-            );
+            const tasks = [...evalTasks.values()]
+              .filter((t) => taskOwnedBy(req, t.owner))
+              .sort((a, b) => (b.updatedAt ?? b.startedAt).localeCompare(a.updatedAt ?? a.startedAt));
             res.end(JSON.stringify({ tasks: tasks.map(publicEvalTask) }));
             return;
           }
           if (req.method === 'GET' && seg0 && segs[1] === 'log') {
             const task = evalTasks.get(seg0);
+            /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
+            if (task && !taskOwnedBy(req, task.owner)) {
+              res.statusCode = 404;
+              res.end(JSON.stringify({ error: 'unknown eval task' }));
+              return;
+            }
             if (!task) {
               res.statusCode = 404;
               res.end(JSON.stringify({ error: 'unknown eval task' }));
@@ -4619,6 +4858,9 @@ function swiftApiPlugin(): Plugin {
           if (req.method === 'POST' && !seg0) {
             const body = await readJsonBody(req);
             /* Two mutually exclusive forms: api mode (modelId from models.json) or local direct eval (local: { model, adapters?, gpus? } - base + checkpoint evaluated directly). The local form is for the Research watcher and the agent, and is also allowed when manually filled on the eval page. */
+            /* Gateway form: the caller names the OpenAI-compatible endpoint and optionally a twinkle:// LoRA adapter; the credential comes from the body or the visitor's header. No models.json entry is involved, so a visitor can score their own remote checkpoint with their own token. */
+            const remoteBody =
+              body.remote && typeof body.remote === 'object' && !Array.isArray(body.remote) ? body.remote : null;
             const localBody =
               body.local && typeof body.local === 'object' && !Array.isArray(body.local) ? body.local : null;
             const local = localBody
@@ -4638,8 +4880,29 @@ function swiftApiPlugin(): Plugin {
               res.end(JSON.stringify({ error: '本地直评需要 local.model（底座模型）' }));
               return;
             }
-            const config = local ? undefined : loadModels().find((m) => m.id === body.modelId);
-            if (!local && !config) {
+            /* Exhibition mode: a local direct eval would occupy this machine's GPUs */
+            if (launchMode() === 'expo' && local) {
+              res.statusCode = 403;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: '展览模式不支持本机直评（会占用运行机器的显卡）：请用远端网关形态 remote: { baseUrl, model, adapterUri }' }));
+              return;
+            }
+            const remote = remoteBody
+              ? {
+                  baseUrl: String(remoteBody.baseUrl ?? '').trim().replace(/\/+$/, ''),
+                  apiKey: String(remoteBody.apiKey ?? '').trim() || visitorKey(req),
+                  model: String(remoteBody.model ?? '').trim(),
+                  adapterUri: String(remoteBody.adapterUri ?? '').trim(),
+                }
+              : undefined;
+            if (remote && (!remote.baseUrl || !remote.model)) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: '远端网关评测需要 remote.baseUrl 与 remote.model' }));
+              return;
+            }
+            const config = local || remote ? undefined : loadModels().find((m) => m.id === body.modelId);
+            if (!local && !remote && !config) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'application/json');
               res.end(JSON.stringify({ error: `未配置的模型: ${body.modelId}` }));
@@ -4674,9 +4937,9 @@ function swiftApiPlugin(): Plugin {
             mkdirSync(dir, { recursive: true });
             const task: EvalTask = {
               id,
-              modelId: local ? `local:${local.model}` : config!.id,
-              model: local ? local.model : config!.model,
-              baseUrl: local ? '' : config!.baseUrl.replace(/\/+$/, ''),
+              modelId: local ? `local:${local.model}` : remote ? `remote:${remote.model}` : config!.id,
+              model: local ? local.model : remote ? remote.model : config!.model,
+              baseUrl: local ? '' : remote ? remote.baseUrl : config!.baseUrl.replace(/\/+$/, ''),
               items,
               current: 0,
               status: 'starting',
@@ -4685,6 +4948,17 @@ function swiftApiPlugin(): Plugin {
               outputDir: join(dir, 'output'),
               resultJsonl: join(dir, 'results.jsonl'),
               ...(local ? { local } : {}),
+              ...(remote
+                ? {
+                    remote: {
+                      baseUrl: remote.baseUrl,
+                      apiKey: remote.apiKey,
+                      model: remote.model,
+                      ...(remote.adapterUri ? { adapterUri: remote.adapterUri } : {}),
+                    },
+                  }
+                : {}),
+              owner: researchOwnerOf(visitorKey(req)),
               ...(plugins.length ? { plugins } : {}),
               ...(extraArgs ? { extraArgs } : {}),
             };
@@ -4697,6 +4971,12 @@ function swiftApiPlugin(): Plugin {
           /* Rename: only changes the display name in TrainBench, never touches the task itself or the result files */
           if (req.method === 'PATCH' && seg0) {
             const task = evalTasks.get(seg0);
+            /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
+            if (task && !taskOwnedBy(req, task.owner)) {
+              res.statusCode = 404;
+              res.end(JSON.stringify({ error: 'unknown eval task' }));
+              return;
+            }
             if (!task) {
               res.statusCode = 404;
               res.end(JSON.stringify({ error: 'unknown eval task' }));
@@ -4717,6 +4997,12 @@ function swiftApiPlugin(): Plugin {
           }
           if (req.method === 'DELETE' && seg0) {
             const task = evalTasks.get(seg0);
+            /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
+            if (task && !taskOwnedBy(req, task.owner)) {
+              res.statusCode = 404;
+              res.end(JSON.stringify({ error: 'unknown eval task' }));
+              return;
+            }
             if (!task) {
               res.statusCode = 404;
               res.end(JSON.stringify({ error: 'unknown eval task' }));
@@ -5060,6 +5346,11 @@ function swiftApiPlugin(): Plugin {
             const next = { ...(body as Record<string, unknown>) };
             const stored = readSettingsFile();
             for (const k of ['msToken', 'hfToken', 'serverApiKey']) {
+              /* false = the user cleared the field on purpose */
+              if (next[k] === false) {
+                delete next[k];
+                continue;
+              }
               const v = String(next[k] ?? '').trim();
               if (v === '' || v === MASK) {
                 const old = String(stored[k] ?? '').trim();
@@ -5180,6 +5471,7 @@ function swiftApiPlugin(): Plugin {
           log: [], events: [], nodesDone: [], nodesRunning: [], nodesFailed: [],
           activeNodes: [], activeEdges: [], usedEdges: [], seq: 0,
           resource: graph.resource,
+          secretOnDisk: !!graph.resource?.server_api_key,
         };
         const proc = spawn(resolvePython(), ['-m', 'swift.dev.webui.session', join(dir, 'graph.json')], {
           cwd: dir,
@@ -5220,6 +5512,8 @@ function swiftApiPlugin(): Plugin {
         });
         // close fires after stdout/stderr drain, so a trailing run_end is not overwritten by the exit event.
         proc.on('close', (code) => {
+          /* A bootstrap that died before its first protocol line: scrub here too */
+          scrubSessionGraph(session);
           handleSessionLine(session, `[workflow] ${JSON.stringify({
             event: 'session_exit', state: code === 0 ? 'released' : 'lost', exit: code,
           })}`);
@@ -5248,7 +5542,8 @@ function swiftApiPlugin(): Plugin {
           usedEdges: [...session.usedEdges], request_id: session.requestId,
           runEnd: session.runEnd, command_seq: session.seq,
           lastRun: session.lastRun, eventCount: session.events.length,
-          resource: session.resource,
+          /* Expo mode: the session key is a visitor's credential and the session table is machine-wide, so the public form carries the display mask. Normal mode echoes it back: the single user refills the resource page from it after a restart */
+          resource: launchMode() === 'expo' && session.resource?.server_api_key ? { ...session.resource, server_api_key: MASK } : session.resource,
         };
       }
 
@@ -5921,14 +6216,20 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             for (const task of trainTasks.values()) syncTrainMetricsFile(task);
             res.setHeader('Content-Type', 'application/json');
             /* Most recently updated first: updatedAt falls back to startedAt when missing (e.g. legacy data from before adoption); both stamps are ISO strings, so string comparison equals time order. */
-            const tasks = [...trainTasks.values()].sort((a, b) =>
-              (b.updatedAt ?? b.startedAt).localeCompare(a.updatedAt ?? a.startedAt),
-            );
+            const tasks = [...trainTasks.values()]
+              .filter((t) => taskOwnedBy(req, t.owner))
+              .sort((a, b) => (b.updatedAt ?? b.startedAt).localeCompare(a.updatedAt ?? a.startedAt));
             res.end(JSON.stringify({ tasks: tasks.map(publicTrainTask) }));
             return;
           }
           if (req.method === 'GET' && seg0 && segs[1] === 'checkpoints') {
             const task = trainTasks.get(seg0);
+            /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
+            if (task && !taskOwnedBy(req, task.owner)) {
+              res.statusCode = 404;
+              res.end(JSON.stringify({ error: 'unknown train task' }));
+              return;
+            }
             if (!task) {
               res.statusCode = 404;
               res.end(JSON.stringify({ error: 'unknown train task' }));
@@ -5990,6 +6291,12 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
           }
           if (req.method === 'GET' && seg0 && segs[1] === 'log') {
             const task = trainTasks.get(seg0);
+            /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
+            if (task && !taskOwnedBy(req, task.owner)) {
+              res.statusCode = 404;
+              res.end(JSON.stringify({ error: 'unknown train task' }));
+              return;
+            }
             if (!task) {
               res.statusCode = 404;
               res.end(JSON.stringify({ error: 'unknown train task' }));
@@ -6002,6 +6309,12 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
           /* Checkpoint pruning (POST :id/prune {keep:N}): deletes only old checkpoint directories under this task's output, keeping the latest N; lineage is rewritten accordingly. The disk-pressure exit — shared by agents (prune_checkpoints tool) and humans (curl). The remote form forwards the server's delete-checkpoint API (same run id mapping source). */
           if (req.method === 'POST' && seg0 && segs[1] === 'prune') {
             const task = trainTasks.get(seg0);
+            /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
+            if (task && !taskOwnedBy(req, task.owner)) {
+              res.statusCode = 404;
+              res.end(JSON.stringify({ error: 'unknown train task' }));
+              return;
+            }
             if (!task) {
               res.statusCode = 404;
               res.end(JSON.stringify({ error: 'unknown train task' }));
@@ -6034,6 +6347,8 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
                   );
                 }
                 writeTrainLineage(task);
+                /* Deleted server-side checkpoints must leave the LoRA listing too */
+                invalidateRemoteLoras();
                 pushTrainLog(
                   task,
                   `[TrainBench] 远端清理旧 checkpoint：保留最新 ${keep} 个，删除 ${victims.map((v) => v.name).join('、') || '（无）'}`,
@@ -6284,7 +6599,28 @@ if (req.method === 'POST' && !seg0) {
             /* params only accepts scalar KV (key = CLI flag name); non-scalar values are dropped */
             const params: Record<string, string | number | boolean> = {};
             for (const [k, v] of Object.entries(body.params ?? {})) {
+              /* Same rule as PATCH: keys the executor assembles itself must not be duplicated in the free params (a second --tuner would win in argparse and bypass the remote LoRA-only check below) */
+              if (TRAIN_OWNED_KEYS.has(k)) continue;
               if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') params[k] = v;
+            }
+            /* Exhibition mode: the visitor's token is the remote credential (it lives in the browser, so the machine-side preference chain has nothing to offer), and a dataset that resolves on this machine belongs to someone else - only hub ids reach the remote service */
+            if (launchMode() === 'expo') {
+              const key = visitorKey(req);
+              if (!key) {
+                res.statusCode = 400;
+                res.setHeader('Content-Type', 'application/json');
+                res.end(JSON.stringify({ error: '展览模式需要访客令牌（x-swift-api-key）作为远端训练凭据' }));
+                return;
+              }
+              /* The visitor's token is the only remote-training credential here: a value coming from a stale snapshot or from a machine-side form must not outrank it */
+              params.server_api_key = key;
+              const localRefs = [...datasets, ...valDatasets].filter(isLocalDatasetRef);
+              if (localRefs.length) {
+                res.statusCode = 400;
+                res.setHeader('Content-Type', 'application/json');
+                res.end(JSON.stringify({ error: `展览模式仅支持 hub 数据集 id，本机路径不可用：${localRefs.join(', ')}` }));
+                return;
+              }
             }
             /* rl's algorithm choice is --rl_type (a 12-value Literal on RLConfig.rl_type). Falls back to dpo when omitted (same as the CLI default); a value outside the Literal is rejected, otherwise it would only blow up at python parse time and TrainBench would just see a failed task. */
             const RL_TYPES = new Set([
@@ -6352,6 +6688,7 @@ if (req.method === 'POST' && !seg0) {
             const name = String(body.name ?? '').trim() || undefined;
             const base = {
               id,
+              owner: researchOwnerOf(visitorKey(req)),
               ...(name ? { name } : {}),
               taskType,
               model,
@@ -6386,6 +6723,12 @@ if (req.method === 'POST' && !seg0) {
           /* Rename: only changes the display name inside TrainBench */
           if (req.method === 'PATCH' && seg0) {
             const task = trainTasks.get(seg0);
+            /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
+            if (task && !taskOwnedBy(req, task.owner)) {
+              res.statusCode = 404;
+              res.end(JSON.stringify({ error: 'unknown train task' }));
+              return;
+            }
             if (!task) {
               res.statusCode = 404;
               res.end(JSON.stringify({ error: 'unknown train task' }));
@@ -6406,6 +6749,12 @@ if (req.method === 'POST' && !seg0) {
           }
           if (req.method === 'DELETE' && seg0) {
             const task = trainTasks.get(seg0);
+            /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
+            if (task && !taskOwnedBy(req, task.owner)) {
+              res.statusCode = 404;
+              res.end(JSON.stringify({ error: 'unknown train task' }));
+              return;
+            }
             if (!task) {
               res.statusCode = 404;
               res.end(JSON.stringify({ error: 'unknown train task' }));
@@ -6681,18 +7030,19 @@ if (req.method === 'POST' && !seg0) {
           const url = new URL(req.url ?? '/', 'http://local');
           const segs = url.pathname.split('/').filter(Boolean);
           const seg0 = segs[0];
+          const visible = researchVisible(req);
 
           if (req.method === 'GET' && !seg0) {
             res.setHeader('Content-Type', 'application/json');
             /* Most recently updated first (same rule as the task list); falls back to createdAt when missing */
-            const sessions = [...loadResearch()].sort((a, b) =>
-              (b.updatedAt ?? b.createdAt).localeCompare(a.updatedAt ?? a.createdAt),
-            );
+            const sessions = [...loadResearch()]
+              .filter(visible)
+              .sort((a, b) => (b.updatedAt ?? b.createdAt).localeCompare(a.updatedAt ?? a.createdAt));
             res.end(JSON.stringify({ sessions: sessions.map(publicResearchSession) }));
             return;
           }
           if (req.method === 'GET' && seg0 && segs[1] === 'events') {
-            const s = loadResearch().find((x) => x.id === seg0);
+            const s = loadResearch().find((x) => x.id === seg0 && visible(x));
             if (!s) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'application/json');
@@ -6711,7 +7061,7 @@ if (req.method === 'POST' && !seg0) {
             return;
           }
           if (req.method === 'GET' && seg0) {
-            const s = loadResearch().find((x) => x.id === seg0);
+            const s = loadResearch().find((x) => x.id === seg0 && visible(x));
             if (!s) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'application/json');
@@ -6723,18 +7073,27 @@ if (req.method === 'POST' && !seg0) {
             return;
           }
           if (req.method === 'POST' && !seg0) {
-            if (launchMode() === 'expo') {
-              res.statusCode = 403;
-              res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式不保存配置到运行机器' }));
-              return;
-            }
             const body = (await readJsonBody(req)) as Record<string, unknown>;
             const str = (k: string): string => String(body?.[k] ?? '').trim();
             const plan = (body?.evalPlan ?? {}) as Record<string, unknown>;
             const metric = (plan.metric ?? {}) as Record<string, unknown>;
             const budget = (body?.budget ?? {}) as Record<string, unknown>;
             const mode = plan.mode === 'during' || plan.mode === 'parallel' ? plan.mode : 'checkpoint';
+            /* Exhibition mode: the session is stored under the visitor's own ledger file, and only forms that run entirely on the remote service are accepted - custom scoring needs a script on this machine, during/parallel timing needs local cards */
+            if (launchMode() === 'expo') {
+              if (!visitorKey(req)) {
+                res.statusCode = 400;
+                res.setHeader('Content-Type', 'application/json');
+                res.end(JSON.stringify({ error: '展览模式需要访客令牌（x-swift-api-key）' }));
+                return;
+              }
+              if (metric.kind === 'custom' || mode !== 'checkpoint') {
+                res.statusCode = 400;
+                res.setHeader('Content-Type', 'application/json');
+                res.end(JSON.stringify({ error: '展览模式仅支持 evalscope 基准 + checkpoint 时机：自定义判分需要脚本，训练中/并行评测需要本机显卡' }));
+                return;
+              }
+            }
             const direction = plan.direction === 'lower' ? 'lower' : 'higher';
             const threshold = Number(plan.threshold);
             const maxIterations = Number(budget.maxIterations);
@@ -6767,6 +7126,7 @@ if (req.method === 'POST' && !seg0) {
               events: [],
               eventLog: [],
               createdAt: researchNow(),
+              owner: researchOwnerOf(visitorKey(req)),
             };
             const missing: string[] = [];
             if (!session.goal) missing.push('goal');
@@ -6782,16 +7142,19 @@ if (req.method === 'POST' && !seg0) {
               res.end(JSON.stringify({ error: `缺少必填字段: ${missing.join(', ')}` }));
               return;
             }
-            saveResearch([...loadResearch(), session]);
+            /* Only the owner's ledger file is written, and the owner's earlier sessions are kept: another visitor's sessions are never rewritten, and creating a session must not drop the ones already there */
+            const owner = session.owner ?? 'machine';
+            saveResearch([...loadResearch().filter((x) => (x.owner ?? 'machine') === owner), session], owner);
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ session }));
             return;
           }
           if (req.method === 'PATCH' && seg0) {
-            if (launchMode() === 'expo') {
-              res.statusCode = 403;
+            /* A session of another visitor answers 404 (ids cannot be probed) */
+            if (!loadResearch().some((x) => x.id === seg0 && visible(x))) {
+              res.statusCode = 404;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式不保存配置到运行机器' }));
+              res.end(JSON.stringify({ error: 'unknown research session' }));
               return;
             }
             const body = (await readJsonBody(req)) as Record<string, unknown>;
@@ -6839,7 +7202,8 @@ if (req.method === 'POST' && !seg0) {
               if (body.trainConfig && typeof body.trainConfig === 'object') {
                 const tc = body.trainConfig as Record<string, unknown>;
                 const params: Record<string, string | number | boolean> = {};
-                for (const [k, v] of Object.entries(tc.params ?? {})) {
+                /* Exhibition mode: the credential is filtered out before anything is copied, so a caller-supplied key cannot enter the persisted snapshot */
+                for (const [k, v] of Object.entries(snapshotTrainParams((tc.params ?? {}) as Record<string, unknown>))) {
                   if (TRAIN_OWNED_KEYS.has(k)) continue;
                   if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') params[k] = v;
                 }
@@ -6936,7 +7300,7 @@ if (req.method === 'POST' && !seg0) {
           /* Hard delete (list page delete button, purge=1): the archive entry and the session's own data directory are removed together. Only the default location is cleaned (dataDir resolves under research/<id>/) — user-specified directories (e.g. data/v3) may be shared data in use by other experiments and are left alone. Training/evaluation tasks have independent lifecycles and keep running on their own pages, unaffected by the delete. */
           if (req.method === 'DELETE' && seg0 && url.searchParams.get('purge') === '1') {
             const sessions = loadResearch();
-            const idx = sessions.findIndex((x) => x.id === seg0);
+            const idx = sessions.findIndex((x) => x.id === seg0 && visible(x));
             if (idx < 0) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'application/json');
@@ -6944,7 +7308,9 @@ if (req.method === 'POST' && !seg0) {
               return;
             }
             const [removed] = sessions.splice(idx, 1);
-            saveResearch(sessions);
+            /* Only the owner's file is rewritten */
+            const owner = removed.owner ?? 'machine';
+            saveResearch(sessions.filter((x) => (x.owner ?? 'machine') === owner), owner);
             const owned = join(workspaceRoot(), 'research', seg0);
             const dataAbs = resolve(workspaceRoot(), removed.dataDir);
             if (dataAbs === owned || dataAbs.startsWith(owned + sep)) {
@@ -6956,6 +7322,12 @@ if (req.method === 'POST' && !seg0) {
             return;
           }
           if (req.method === 'DELETE' && seg0) {
+            if (!loadResearch().some((x) => x.id === seg0 && visible(x))) {
+              res.statusCode = 404;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: 'unknown research session' }));
+              return;
+            }
             await mutateResearch(seg0, (s) => {
               if (['preparing', 'training', 'evaluating', 'deciding'].includes(s.status)) {
                 s.status = 'stopped';
@@ -7080,6 +7452,7 @@ if (req.method === 'POST' && !seg0) {
               sampling?: unknown;
               noApproval?: unknown;
               contextTokens?: unknown;
+              uiLocale?: unknown;
               singleStream?: unknown;
             };
             const text = typeof body.text === 'string' ? body.text : '';
@@ -7140,9 +7513,13 @@ if (req.method === 'POST' && !seg0) {
               typeof body.contextTokens === 'number' && Number.isFinite(body.contextTokens) && body.contextTokens > 0
                 ? body.contextTokens
                 : undefined;
+            /* UI locale of the submitting page: the user-facing copy produced inside this turn (approval cards, notices, shell reasons) follows the visitor's language - in expo the machine-level preference is not the visitor's. Accepted values only */
+            const uiLocale = body.uiLocale === 'en' || body.uiLocale === 'zh' ? body.uiLocale : undefined;
             /* Exhibition-mode conversation token travels in a header (same lookup as the /api/chat proxy) */
             const headerKey = req.headers['x-swift-api-key'];
             const apiKey = typeof headerKey === 'string' && headerKey ? headerKey : undefined;
+            /* Remembered for wakeup turns of this conversation (the watcher has no request of its own) */
+            if (apiKey) convKeys.set(conv, apiKey);
             const r = engine.submitTurn(conv, {
               text,
               models,
@@ -7153,6 +7530,7 @@ if (req.method === 'POST' && !seg0) {
               ...(typeof body.title === 'string' ? { title: body.title } : {}),
               ...(sampling ? { sampling } : {}),
               ...(contextTokens ? { contextTokens } : {}),
+              ...(uiLocale ? { uiLocale } : {}),
               ...(apiKey ? { apiKey } : {}),
               ...(noApproval ? { noApproval: true } : {}),
               ...(singleStream ? { singleStream: true } : {}),
@@ -7659,6 +8037,24 @@ if (req.method === 'POST' && !seg0) {
               return;
             }
           }
+          /* Exhibition mode: the workspace is one directory shared by every visitor, so nothing is written or edited here (the engine drops the write tools too; this rejects direct calls) */
+          if (launchMode() === 'expo' && (body.op === 'write' || body.op === 'edit')) {
+            res.statusCode = 403;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: '展览模式不保存文件到运行机器' }));
+            return;
+          }
+          /* Exhibition mode: the session directories hold every visitor's orchestration declaration and run log, so they are not readable through the shared workspace (grep skips the directory below) */
+          if (
+            launchMode() === 'expo'
+            && !!abs
+            && withinRealRoots(abs, [join(workspaceRoot(), 'workflow-sessions')])
+          ) {
+            res.statusCode = 403;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: '展览模式下会话目录不对访客开放' }));
+            return;
+          }
           /* The swift source root and external data roots are read-only: only list / read allowed */
           if (
             (body.root === 'swift' || body.root === 'external') &&
@@ -7752,7 +8148,15 @@ if (req.method === 'POST' && !seg0) {
                 : 50;
             const state = { matches: [] as string[], scanned: 0, truncated: false, deadline: Date.now() + 8000 };
             /* Hit paths are relative to the root — the model can pass them straight back as read_file's path */
-            await grepFiles(re, baseRoot, body.path ?? '.', maxResults, state).catch(() => {
+            await grepFiles(
+              re,
+              baseRoot,
+              body.path ?? '.',
+              maxResults,
+              state,
+              /* Exhibition mode: a whole-workspace search must not walk into the other visitors' session directories */
+              launchMode() === 'expo' && baseRoot === workspaceRoot() ? ['workflow-sessions'] : [],
+            ).catch(() => {
               state.truncated = true;
             });
             res.setHeader('Content-Type', 'application/json');
@@ -7910,6 +8314,13 @@ if (req.method === 'POST' && !seg0) {
             return;
           }
           const body = (await readJsonBody(req)) as { cmd?: string; ack?: boolean };
+          /* Exhibition mode: the approval card is answered by the visitor and the runtime machine is shared by every visitor, so no command runs here at all - the read-only white list included (env/cat expose the machine's files and tokens). The engine drops the tool in this mode too; this rejects direct calls */
+          if (launchMode() === 'expo') {
+            res.statusCode = 403;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: '展览模式不在运行机器上执行命令' }));
+            return;
+          }
           if (!body.cmd || typeof body.cmd !== 'string') {
             res.statusCode = 400;
             res.setHeader('Content-Type', 'application/json');

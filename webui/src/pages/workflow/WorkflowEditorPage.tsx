@@ -431,12 +431,26 @@ export function WorkflowEditorPage() {
       ? { mode: 'remote', server_url: gpuSel.serverUrl.trim(), server_api_key: gpuSel.serverApiKey.trim() }
       : { mode: 'local', cards: gpuSel.cards };
 
-  /* Demo-mode lock: the local tier is entirely unselectable (the server-side tier guard rejects it too); a local declaration restored from the persisted graph or a session snapshot converges to the cluster tier on mount. Depends only on mode, so convergence is one-shot — later manual switches are not pulled back. */
+  /** Persisted / exported form: in expo the remote token is dropped — the shared YAML file and the browser's storage outlive the session, and the token is re-attached per run from the in-memory settings. The api layer strips it again on write, which also covers imported files. */
+  const persistedResourceDecl = (): WorkflowResourceDecl => {
+    const decl = resourceDecl();
+    return mode === 'expo' && decl.mode === 'remote' ? { ...decl, server_api_key: '' } : decl;
+  };
+
+  /* Demo-mode lock: the local tier is entirely unselectable (the server-side tier guard rejects it too); a local declaration restored from the persisted graph or a session snapshot converges to the remote tier. The endpoint and the session token are filled from the visitor's settings while they are still empty — settings can land after this effect's first pass (direct open / refresh, where the persisted declaration carries no token either). Only fills empties, so a manual edit is never overwritten. */
   useEffect(() => {
-    if (mode === 'expo') {
-      setGpuSel((s) => (s.mode === 'local' ? { ...s, mode: 'cluster' } : s));
-    }
-  }, [mode]);
+    if (mode !== 'expo') return;
+    setGpuSel((s) => {
+      if (s.mode !== 'local' && s.mode !== 'remote') return s;
+      const serverUrl = s.serverUrl || (settings.serverBaseUrl ?? '');
+      const serverApiKey = s.serverApiKey || remoteSessionToken;
+      const nextMode = s.mode === 'local' ? 'remote' : s.mode;
+      return serverUrl === s.serverUrl && serverApiKey === s.serverApiKey && nextMode === s.mode
+        ? s
+        : { ...s, mode: nextMode, serverUrl, serverApiKey };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, gpuSel.mode, settings.serverBaseUrl, remoteSessionToken]);
 
   /** Persisted form of the canvas triple + resource declaration (no frames key when empty; version is the canvas's real version — an unupgraded old graph is saved back still old so the upgrade flow takes over again on re-read instead of being stamped v5) */
   const graphOut = (): FlowGraph => ({
@@ -446,12 +460,12 @@ export function WorkflowEditorPage() {
     edges,
     ...(frames.length ? { frames } : {}),
     /* GPU / cluster declarations persist with the experiment: backfilled on re-entering the editor, independent of the session being alive */
-    resource: resourceDecl(),
+    resource: persistedResourceDecl(),
   });
 
   /* Autosave: debounce 1s after canvas structure changes, then write back to the flows store (saved experiments only; /workflow/new keeps 'first record on save' semantics). The structure fingerprint strips run lights — light changes do not trigger writes; while an upgrade proposal is pending the canvas is the original placeholder and is not written. Manual save and pre-run save keep their immediate paths; this only covers 'edited, forgot to save, lost on refresh'. */
   const structuralKey = useMemo(
-    () => JSON.stringify({ nodes: nodes.map(({ status, ...rest }) => rest), edges, frames, resource: resourceDecl() }),
+    () => JSON.stringify({ nodes: nodes.map(({ status, ...rest }) => rest), edges, frames, resource: persistedResourceDecl() }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [nodes, edges, frames, gpuSel, clusterAddress],
   );
@@ -843,7 +857,8 @@ export function WorkflowEditorPage() {
           setGpuSel({
             ...EMPTY_GPU_SELECTION, mode: 'remote',
             serverUrl: session.resource.server_url,
-            serverApiKey: session.resource.server_api_key ?? '',
+            /* The public form masks a stored key: the mask is not a credential (empty here is refilled from the session token) */
+            serverApiKey: session.resource.server_api_key === '***' ? '' : session.resource.server_api_key ?? '',
           });
         } else if (session.resource?.mode === 'cluster') {
           setGpuSel({ ...EMPTY_GPU_SELECTION, mode: 'cluster', count: session.resource.cluster_gpus });

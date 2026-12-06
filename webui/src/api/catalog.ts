@@ -1,6 +1,6 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
-/** Candidate list for the create page (models/datasets). Source of truth is the two swift registries: all hub ids expanded from MODEL_MAPPING plus the dataset ids of DATASET_MAPPING (backend spawns python once to probe and caches; new swift models appear after a TrainBench restart), plus models already downloaded in the local modelscope cache. The list is a shortcut, not a whitelist: SearchSelect/TagInput accept any free input (local paths, hub ids outside the list). */
+/** Candidate list for the create pages, from the swift registries plus the local modelscope cache; a shortcut, not a whitelist - free input (local paths, other hub ids) is accepted. */
 
 import { useRef, useState } from 'react';
 
@@ -68,18 +68,8 @@ export function ckptPick(map: Record<string, CkptEntry>, value: string): { model
   return { model: c.baseModel ?? '', adapters: c.path };
 }
 
-/*
- * Where a picked local checkpoint lands on the new-task pages (train/deploy/eval/export):
- * a full checkpoint writes its path to the model field, a LoRA checkpoint writes its
- * training-time base to the model field and its path to adapters; any other value goes to
- * the model field as typed. Editing the model afterwards does not clear adapters (it is an
- * explicit, visible field).
- *
- * The page keeps owning the model field (submit, command preview and the AI assistant all
- * read it); the hook only remembers WHICH checkpoint was picked. The model field ends up as
- * the base name, so two checkpoints of one base look identical in the input — `display`
- * names the picked one for SearchSelect to caption under the input.
- */
+/* Local-checkpoint pick on the new-task pages: a full ckpt writes its path to model; a LoRA writes its training-time base to model and its path to adapters (editing model never clears adapters).
+   The page owns the model field; the hook only remembers the pick, and display captions it under the input since two ckpts of one base look identical. */
 export function useCkptModelField(
   setModel: (v: string) => void,
   setAdapterPath: (path: string) => void,
@@ -112,10 +102,8 @@ export function modelOption(m: CatalogEntry): { value: string; hint?: string } {
   return { value: m.id, ...(hint ? { hint } : {}) };
 }
 
-/* Remote twinkle-server listings (/api/remote-models, /api/remote-loras). The session token
-   travels in x-swift-api-key (the server never holds it in expo); an empty token sends no header and
-   the server uses its stored credential. `base` is the visitor's server_base_url setting, empty = hub
-   default. The server caches 1h and drops the LoRA listing when a remote run ends. */
+/* Remote twinkle-server listings: the session token travels in x-swift-api-key (empty token sends no header; the server uses its stored credential); base is the visitor's server_base_url, empty = hub default.
+   The server caches 1h and drops the LoRA listing when a remote run ends. */
 interface RemoteListingOpts {
   token?: string;
   base?: string;

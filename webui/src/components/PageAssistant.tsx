@@ -30,7 +30,8 @@ import { SelectInput } from './FormField';
 import type { ModuleKey } from '@/theme/modules';
 import { MODULES } from '@/theme/modules';
 
-/** Page AI assistant panel: real model (models.json config) + continued chat; turns run entirely in the server engine (single-writer: execution, persistence and approval suspension are server-side; the panel only submits and watches SSE). Two forms share this component: task list/detail pages pass toolNames 'task:<module>' (engine registry key); the create page (via ConfigFormShell) passes fields + onSubmit so the schema goes with the turn (pageTools) while the executor stays in the page - the engine suspends upward (SSE page-tool event), the page executes and returns the result to resume the turn. ActionCards are applied one by one. Chats are page-scoped: assistant-created chats carry a page tag in the chats registry and appear only in this page's panel (not on ChatPage). Single stream - history is model-agnostic (fixed '*' bucket); the model is only the next turn's executor. Defaults to a new chat (no context). The create page's config assistant injects the skills index and swift source/env tools with the turn (knowledge for filling swift CLI args). */
+/** Page AI assistant panel: turns run entirely in the server engine (single-writer); the panel only submits and watches SSE.
+ * Create pages pass fields + onSubmit (pageTools): the engine suspends upward, the page executes and resumes the turn; chats are page-scoped, single model-agnostic stream ('*' bucket). */
 
 /** A form field the assistant can read and write (key matches the CLI flag / form key) */
 export interface ConfigField {

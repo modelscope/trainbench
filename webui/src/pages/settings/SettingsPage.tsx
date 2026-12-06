@@ -50,10 +50,8 @@ const EMPTY_DRAFT: Draft = {
   editing: false,
 };
 
-/* Credential input that never echoes a stored value: the server returns '***' for set
-   tokens. Focusing clears the mask for editing; blurring an untouched field restores it.
-   Empty or masked posts keep the stored value server-side, so removing a stored credential is
-   a separate explicit action (onClear), shown only while a stored value is there. */
+/* Credential input that never echoes a stored value (the server returns '***'): focus clears the mask, blurring an untouched field restores it.
+   Empty or masked posts keep the stored value; removing it is a separate explicit action (onClear), shown only while a value is stored. */
 function TokenInput({ value, onChange, placeholder, className, onClear }: {
   value: string; onChange: (v: string) => void; placeholder?: string; className?: string; onClear?: () => void;
 }) {

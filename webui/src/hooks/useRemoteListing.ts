@@ -7,14 +7,8 @@ type Opts = { token?: string; base?: string };
 const loadModels = (o: Opts) => listRemoteModels(o);
 const loadLoras = (o: Opts) => listRemoteLoras(o);
 
-/**
- * A listing of the remote twinkle-server (GET /api/remote-models or /api/remote-loras), read
- * through the server-side 1h cache. Loaded when enabled, again on credential/endpoint change,
- * then hourly to follow that cache; a failed refresh keeps the previous list.
- *
- * token: the session token sent in x-swift-api-key. '' or '***' sends no header - '***' is the
- * settings mask meaning a machine-side credential is stored and the server uses that one.
- */
+/** Remote twinkle-server listing via the server-side 1h cache: loads when enabled, on credential/endpoint change, then hourly; a failed refresh keeps the previous list.
+ * token: sent in x-swift-api-key; '' or '***' sends no header ('***' = a machine-side credential is stored and the server uses it). */
 function useRemoteListing<T>(
   enabled: boolean,
   opts: { token?: string | null; base?: string | null },

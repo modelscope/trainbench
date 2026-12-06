@@ -1,10 +1,6 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
-/**
- * English messages. Keys mirror zh.ts (typed via MessageKey); untranslated
- * keys may be omitted here — the runtime falls back to the Chinese source,
- * so coverage can grow page by page without breaking anything.
- */
+/** English messages; keys mirror zh.ts - omitted keys fall back to the Chinese source at runtime. */
 import type { MessageTable } from './zh';
 
 export const en: Partial<MessageTable> = {

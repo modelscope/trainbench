@@ -130,9 +130,8 @@ export function TrainNewPage() {
   }, [baseModelOptions, remoteModels, t]);
   /* Local training checkpoints: a picked one lands on model/adapters through this hook. */
   const ckptField = useCkptModelField(setModel, (path) => setParam('adapters', path));
-  /* The user's remote LoRA checkpoints: in remote mode the continue-from field lists them (one
-     twinkle:// uri per checkpoint, the hub id once pushed). Needs a credential - the machine-side key
-     in normal mode, the session token in expo. */
+    /* The user's remote LoRA checkpoints for the continue-from field in remote mode (one twinkle:// uri per ckpt, the hub id once pushed).
+     Needs a credential - the machine-side key in normal mode, the session token in expo. */
   const { loras: remoteLoras } = useRemoteLoras(params.mode === 'remote' && (launch !== 'expo' || !!sessionToken), {
     token: sessionToken,
     base: settings.serverBaseUrl,
@@ -262,7 +261,7 @@ export function TrainNewPage() {
       .then((tasks) => {
         const src = tasks.find((x) => x.id === from) as TrainTaskInfo | undefined;
         if (!src) return;
-        /* Code tasks (legacy of a retired form) have no CLI form fields to restore: keep the form empty */
+                /* Code tasks have no CLI form fields to restore: keep the form empty */
         if (src.taskType === 'code') return;
         setModel(src.model);
         setTaskType(src.taskType);
@@ -403,11 +402,8 @@ export function TrainNewPage() {
   useEffect(() => {
     if (isRemoteMode && tuner !== 'lora') setTuner('lora');
   }, [isRemoteMode, tuner]);
-  /* remote pushes the finished LoRA to ModelScope by default: the recipe uploads the twinkle://
-     checkpoint under {user}/{model}-{time} (the server token names the user), so a visitor of a
-     shared host keeps a durable copy - the twinkle uri alone is only findable while the browser
-     session lasts. Entering remote sets it when unset; leaving remote drops it (local push needs
-     an explicit hub_model_id). */
+    /* remote pushes the finished LoRA to ModelScope by default ({user}/{model}-{time} via the server token), so a shared-host visitor keeps a durable copy.
+     Entering remote sets it when unset; leaving remote drops it (local push needs an explicit hub_model_id). */
   useEffect(() => {
     setParams((prev) => {
       if (isRemoteMode) return prev.push_to_hub === undefined ? { ...prev, push_to_hub: true } : prev;

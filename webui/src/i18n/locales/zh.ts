@@ -1,6 +1,6 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
-/** zh copy (source language). Flat keys: `area.item`; new pages extend by prefix. This is the single source of truth: the MessageKey type is inferred from this file and keys missing in en.ts fall back here at runtime, so translations can be filled in page by page without empty strings. */
+/** zh copy (source language): the MessageKey type is inferred from this file; keys missing in en.ts fall back here at runtime. */
 export const zh = {
   /* ---------- Module navigation (consumed by theme/modules.ts) ---------- */
   'nav.chat': '对话',

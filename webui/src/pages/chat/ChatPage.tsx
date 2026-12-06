@@ -697,9 +697,8 @@ export function ChatPage() {
     [modelConfigs, settings.serverBaseUrl],
   );
   const needsToken = (modelId: string) => msModelIds.has(modelId) || twinkleIds.has(modelId);
-  /* twinkle-server LoRA of the single-model chat: the user's remote checkpoints (twinkle:// paths;
-     the hub id once pushed). Each turn sends the pick as adapter_uri; needs a credential - the
-     machine-side key in normal mode, the session token in expo. */
+    /* twinkle-server LoRA of the single-model chat (twinkle:// paths; the hub id once pushed): each turn sends the pick as adapter_uri.
+     Needs a credential - the machine-side key in normal mode, the session token in expo. */
   const [loraUri, setLoraUri] = useState('');
   /* Whether the visitor chose an entry in the LoRA dropdown of this conversation: an untouched dropdown lets a connection's default LoRA apply (the proxy falls back to it), while the explicit 'no LoRA' pick sends an empty adapter_uri so the bare base model answers */
   const [loraTouched, setLoraTouched] = useState(false);
@@ -1650,7 +1649,7 @@ export function ChatPage() {
             {compare ? (
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <span className="text-muted-foreground text-[13px]">{t('chat.compareModels')}</span>
-                {/* Previously a mode="multiple" dropdown + maxCount. Flattened into checkboxes for the same reason as form pages: with only 5 options, ticking is two steps fewer than open, tick, click outside to close. max=3 is a layout limit; any more columns and each is too narrow to read a full answer. */}
+                {/* Checkboxes rather than a multiple dropdown: with only 5 options, ticking is fewer steps. max=3 is a layout limit; more columns make each too narrow to read a full answer. */}
                 <CheckboxGroup value={models} onChange={setModels} options={modelOptions} max={3} />
                 <Tooltip>
                   <TooltipTrigger asChild>

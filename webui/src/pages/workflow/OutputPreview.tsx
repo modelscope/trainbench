@@ -15,7 +15,8 @@ import {
   Dialog, DialogContent, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog';
 
-/** Bounded preview of node outputs: the preview command is the only place that materializes heavy payload references in a session (lazy-collect on click), so this is the source of truth for viewing outputs — run_end deliberately carries zero outputs, heavy data never travels with the event stream. Three drill-down levels match the three preview replies: node -> lane list (total + head samples) -> single lane page (offset/limit). Pages and scalars have copy buttons. Lanes with a history array (train_step metrics, score reward) render a line chart before the raw JSON. Lane buttons show the output port role rather than server keys like 'artifact' (hover title keeps the key). The first lane auto-expands since pages are bounded (limit 20). Single-lane nodes drop the buttons; multi-lane nodes keep them for switching. */
+/** Bounded preview of node outputs: the preview command is the only place that materializes heavy payload references (run_end carries zero outputs).
+ * Drill-down: node -> lane list -> single lane page (offset/limit); lanes with a history array render a line chart before the raw JSON. */
 
 const PAGE_LIMIT = 20;
 
@@ -325,9 +326,8 @@ export function OutputPreview({
       {!singleLane && (
         <div className="flex flex-wrap gap-1.5">
           {laneKeys.map((key) => {
-            /* A lane whose value is None (an optional channel the round did
-             * not produce, e.g. advantage.returns outside GAE) summarizes as
-             * null -- show the bare name instead of crashing on .total. */
+                        /* A lane whose value is None (an optional channel the round did not produce, e.g. advantage.returns outside GAE)
+               summarizes as null -- show the bare name instead of crashing on .total. */
             const summary = overview.lanes![key];
             const total = typeof summary?.total === 'number' ? summary.total : null;
             /* Lane buttons show the output port role (server keys like 'artifact' mean nothing to users); the key leaves the UI and stays in the hover title. Lanes without a role fall back to the key. */

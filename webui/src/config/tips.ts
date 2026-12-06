@@ -1,6 +1,6 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
-/** Rotating tips at the bottom. This file is the only place to maintain them: one-liners about models and training (no deep-dive topics). Each tip is distilled from one ms-swift docs page; doc(...) builds the zh/en URLs (modelscope.github.io/ms-swift-space, under the docs site's stable version alias so a version rename breaks none of them) and the bottom bar renders them as clickable links in a new tab (enUrl for en). Adding a tip = one sentence supported by the docs + source page + en text; entries without a page leave url empty. State only facts the docs support, numbers verbatim. */
+/** Rotating bottom-bar tips, maintained only here: one docs-supported sentence per tip (numbers verbatim) plus its source page; entries without a page leave url empty. */
 
 export interface Tip {
   text: string;

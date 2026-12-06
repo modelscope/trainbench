@@ -6,7 +6,8 @@ import { defaultColorSchemes, normalizeColorSchemes, type ColorSchemes } from '@
 import { setFlowsExpoMode } from '@/api/flows';
 import { setSessionToken } from '@/api/base';
 
-/** Global preferences. The first global state in the project—before it every bit of state was a page's own useState. Reason: the tips toggle is changed on the settings page but takes effect in the footbar, far apart in the component tree. Persisted machine-side (~/.trainbench/trainbench-settings.json, same directory as models.json), read and written in full via /api/settings, so preferences survive stopping TrainBench or switching browsers, which localStorage can't guarantee. Writes are optimistic: change locally, debounced POST; a server write failure only affects the next startup read, no rollback. Exception in expo mode (shared machine): the machine-side file is a shared surface, so this state lives in the tab's sessionStorage—starts from defaults, survives a refresh, vanishes when the tab closes, no POST ever sent (the server also returns 403 for POST as a second guard) */
+/** Global preferences persisted machine-side (~/.trainbench/trainbench-settings.json) via /api/settings; writes are optimistic (local change, debounced POST, no rollback).
+ * Expo mode exception: state lives in the tab's sessionStorage and no POST is ever sent (the server also 403s POST). */
 
 /** Sampling params sent with every chat request, and the context budget of the chat history */
 /** Context budget of the chat history, in tokens. Rolling summary and in-turn truncation judge by it; it must not exceed the real window of the chosen model. The two small tiers exist for models with a short window: the default (100K) already exceeds them, and their long conversations would otherwise be rejected by the upstream on every turn without ever triggering compression */
@@ -123,9 +124,8 @@ function mergeSaved(saved: unknown): Settings {
   return { ...DEFAULTS, ...s, locale, theme, hub, colorSchemes, msToken, hfToken, serverBaseUrl, serverApiKey, chatDefaults, systemPrompts, showHeroCases: s.showHeroCases !== false };
 }
 
-/** The deployment default (TRAINBENCH_SERVER_BASE_URL) stands in for an unset serverBaseUrl: the settings
-    page shows it as the field's value and every reader of the setting sees it, so the env var merges into
-    the existing setting chain. A value the user set always wins. */
+/** The deployment default (TRAINBENCH_SERVER_BASE_URL) stands in for an unset serverBaseUrl: the settings page shows it and every reader of the setting sees it.
+    A value the user set always wins. */
 function withServerBaseDefault(next: Settings, deploymentDefault: string): Settings {
   return next.serverBaseUrl || !deploymentDefault ? next : { ...next, serverBaseUrl: deploymentDefault };
 }
@@ -158,9 +158,8 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const [boot, setBoot] = useState<BootInfo | null>(null);
   const mode = boot?.mode ?? null;
 
-  /* boot: fetch launch mode (the sole relay of server TRAINBENCH_MODE) and the deployment's default
-     twinkle-server endpoint (TRAINBENCH_SERVER_BASE_URL, '' when unset). Failure means normal—mode
-     distinction is meaningless when the server doesn't respond */
+    /* boot: fetch launch mode (relay of server TRAINBENCH_MODE) and the deployment default endpoint (TRAINBENCH_SERVER_BASE_URL, '' when unset).
+     Failure means normal - mode distinction is meaningless when the server doesn't respond. */
   useEffect(() => {
     let cancelled = false;
     void (async () => {

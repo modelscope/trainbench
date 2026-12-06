@@ -78,9 +78,8 @@ def main() -> None:
             seen_keys.add(key)
             out_rows.append(row)
 
-    # Extension seam: this template only does deterministic structural augmentation.
-    # For model-driven rewriting, subclass in a workspace copy and override
-    # generate_variants(); keep the guards (guard_paths / valid_row / fresh-dir) intact.
+    # Extension seam: deterministic structural augmentation only; for model-driven rewriting, subclass
+    # in a workspace copy and override generate_variants(), keeping the guards (guard_paths / valid_row / fresh-dir) intact.
 
     def failure_to_row(f: dict) -> dict:
         """Failure case -> training row; the expected answer becomes the assistant turn."""

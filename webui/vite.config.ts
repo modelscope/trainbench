@@ -20,7 +20,8 @@ import { composeWakeupMessage, composeScriptWakeupMessage } from './src/agent/wa
 import type { ChatMessage } from './src/api/models';
 import { tStatic } from './src/i18n/static';
 
-/** swift-side API: model config management and OpenAI-protocol proxy. Lives in the dev server because TrainBench has no separate backend; config is stored in ~/.trainbench on the host (TRAINBENCH_HOME overrides the root) and requests to remote models or Tavily search are proxied server-side so API keys never reach the browser. Uses the standard OpenAI wire shape (/chat/completions, messages, SSE stream) so any OpenAI-compatible service plugs in directly. */
+/** swift-side API in the dev server (no separate backend): config stored in ~/.trainbench (TRAINBENCH_HOME overrides the root).
+ * Remote model/Tavily requests are proxied server-side so API keys never reach the browser; standard OpenAI wire shape (/chat/completions, SSE). */
 
 /** Model connection config. id is the user-chosen name; model is the real remote model name. */
 interface StoredModel {
@@ -123,10 +124,8 @@ function readSettingsFile(): TrainbenchSettingsFile {
   }
 }
 
-/* Startup env injection, same convention as HF_TOKEN in spawnEnv: the settings file wins,
-   env only fills empty fields and is never written back to the file. Normal mode only —
-   expo keeps credentials per browser session. MS_TOKEN also feeds remote training and the
-   MS inference proxy (remoteEndpointPref / chat completions). */
+/* Startup env injection (same convention as HF_TOKEN in spawnEnv): the settings file wins; env only fills empty fields, never written back.
+   Normal mode only - expo keeps credentials per browser session; MS_TOKEN also feeds remote training and the MS inference proxy. */
 function loadTrainbenchSettings(): TrainbenchSettingsFile {
   const saved = readSettingsFile();
   if (launchMode() === 'expo') return saved;
@@ -297,10 +296,8 @@ async function listMsDefaultModels(apiKey: string = ''): Promise<{ models: MsMod
         .slice(0, MS_FAMILY_CANDIDATES),
     );
     const flat = candidates.flat();
-    /* Probed in popularity order, one request at a time (parallel requests on one token trip the
-       service's rate limit) and stopped at the third live answer; the whole probe stops on
-       'unknown' (auth failure, rate limit, outage: it says nothing about the model and the
-       next request would fare no better) */
+        /* Probed in popularity order, one request at a time (parallel requests on one token trip the rate limit), stopped at the third live answer;
+       the whole probe stops on 'unknown' (auth failure / rate limit / outage says nothing about the model). */
     const alive: typeof flat = [];
     const probeOf = new Map<object, Probe>();
     if (apiKey) {
@@ -1691,10 +1688,8 @@ function remoteRunIdFromLine(line: string): string | undefined {
   return (line.match(/server training created: id=(\S+)/) ?? line.match(/twinkle:\/\/([^/\s]+)/))?.[1];
 }
 
-/* Credentials stay in process memory only: mask server_api_key in everything persisted or
-   served (spawn echo log, lineage.json, history.json, public API snapshots). The in-memory
-   task.params/args keep the real value for spawn/resume/stop; creation forms re-inject the
-   credential from the login session, so masked reads never feed back into a submission. */
+/* Credentials stay in process memory only: mask server_api_key in everything persisted or served; in-memory task.params/args keep the real value for spawn/resume/stop.
+   Creation forms re-inject the credential from the login session, so masked reads never feed back into a submission. */
 function maskTrainArgs(args: string[]): string[] {
   const out = [...args];
   for (let i = 0; i < out.length - 1; i++) if (out[i] === '--server_api_key') out[i + 1] = '***';
@@ -1846,9 +1841,8 @@ const TRAIN_OWNED_KEYS = new Set([
 /* remote (twinkle-server) endpoint resolution and server API forwarding */
 /* ------------------------------------------------------------------ */
 
-/** Deployment default twinkle-server endpoint: TRAINBENCH_SERVER_BASE_URL as of server startup, '' when unset. Sits between the
- * user's serverBaseUrl setting and the hub default wherever the endpoint is resolved, and GET /api/mode relays it to the frontend,
- * which shows it as the settings field's initial value. */
+/** Deployment default twinkle-server endpoint: TRAINBENCH_SERVER_BASE_URL at server startup, '' when unset; sits between the user's serverBaseUrl setting and the hub default.
+ * GET /api/mode relays it to the frontend as the settings field's initial value. */
 function serverBaseEnv(): string {
   return String(process.env.TRAINBENCH_SERVER_BASE_URL ?? '').trim().replace(/\/+$/, '');
 }
@@ -1936,11 +1930,8 @@ function twinkleApiBase(baseUrl: string): string {
   return base.endsWith('/api/v1') ? base : `${base}/api/v1`;
 }
 
-/* Read-only twinkle-server listings shared by the frontend (trainable models, LoRA checkpoints).
-   Cached 1h per (listing, endpoint, token hash): every request within the hour shares one answer
-   and the server is not asked on each page open. Failures are never cached; concurrent requests
-   for the same key share one in-flight call. The LoRA listing is dropped whenever a remote
-   training run ends, so a finished run is listed right away. */
+/* Read-only twinkle-server listings, cached 1h per (listing, endpoint, token hash); failures never cached, concurrent same-key requests share one in-flight call.
+   The LoRA listing is dropped whenever a remote training run ends, so a finished run is listed right away. */
 const REMOTE_CALL_TTL_MS = 60 * 60 * 1000;
 const remoteCallCache = new Map<string, { value: unknown; expires: number }>();
 const remoteCallInflight = new Map<string, Promise<unknown>>();
@@ -2283,12 +2274,8 @@ interface WorkflowSession {
 const workflowSessions = new Map<string, WorkflowSession>(); // id -> session
 const workflowKeys = new Map<string, string>(); // key -> session id
 
-/*
- * Idle cap of a prewarmed workflow session. The editor page prewarms on entry by spawning a
- * session before anything runs; a session that never received a run holds nothing but the cards it
- * declared, so it is released after this long without one. A session that has run keeps its
- * resources until an explicit release (same-key reuse) and is never reaped.
- */
+/* Idle cap of a prewarmed workflow session: a session that never received a run is released after this long without one.
+ * A session that has run keeps its resources until an explicit release (same-key reuse) and is never reaped. */
 const WORKFLOW_PREWARM_IDLE_MS = 10 * 60 * 1000;
 const WORKFLOW_REAP_INTERVAL_MS = 60 * 1000;
 
@@ -2412,12 +2399,8 @@ function gpuOccupants(): Map<number, { id: string; kind: string }> {
   for (const t of deployTasks.values()) add(t.gpus, t.id, '部署', t.status === 'starting' || t.status === 'running');
   for (const t of evalTasks.values()) add(t.local?.gpus, t.id, '评测', t.status === 'starting' || t.status === 'running');
   for (const t of exportTasks.values()) add(t.gpus, t.id, '导出', t.status === 'running');
-  /*
-   * Workflow sessions, prewarmed ones included: a prewarm only spawns and never runs (no memory
-   * touched), but the card list is already in the process's CUDA_VISIBLE_DEVICES and the next run
-   * reuses that very process. Leaving them out let a training task take the same card, and the
-   * two then ran on it together.
-   */
+    /* Count prewarmed workflow sessions too: a prewarm only spawns, but its card list is already in the process's CUDA_VISIBLE_DEVICES
+     and the next run reuses that process, so omitting them lets a training task collide on the same card. */
   for (const s of workflowSessions.values()) {
     const name = loadFlows().find((f) => f.id === s.key)?.name;
     add(declaredCards(s.resource), name ?? s.key, '编排', workflowSessionAlive(s));
@@ -5023,7 +5006,7 @@ function swiftApiPlugin(): Plugin {
               res.end(JSON.stringify({ error: '至少选择一个评测集' }));
               return;
             }
-            /* Local direct eval is a GPU-occupying job (api mode hits a remote endpoint): it goes through the same GPU slot/disk guard as training/export/deploy - previously eval 'guarded others but was not guarded', so manual submits could collide with a running training (the watcher's automatic path picks free GPUs itself and was unaffected). */
+                        /* Local direct eval is a GPU-occupying job (api mode hits a remote endpoint): it goes through the same GPU slot/disk guard as training/export/deploy, so manual submits cannot collide with a running training. */
             const evalGuardErr = gpuConflictError(local?.gpus) ?? diskGuardError();
             if (evalGuardErr) {
               res.statusCode = 409;
@@ -5356,11 +5339,7 @@ function swiftApiPlugin(): Plugin {
         res.end(JSON.stringify({ hub: hubMode(), locked: hubEnvLocked() }));
       });
 
-      /* Remote twinkle-server listings share one credential and endpoint resolution. Token: the
-         visitor's x-swift-api-key header (expo keeps tokens in the browser), else the machine-side key
-         (normal mode). Endpoint: the caller's server_base_url (query `base`, honored only together
-         with a header token - the machine-side key must never be forwarded to a caller-chosen URL) >
-         settings serverBaseUrl > deployment default (TRAINBENCH_SERVER_BASE_URL) > hub default (ms/hf), the same chain as remote training.
+            /* Remote listings: token = the visitor's x-swift-api-key header (expo), else the machine-side key (normal). Endpoint: query base (honored only with a header token - never forward the machine-side key to a caller-chosen URL) > settings serverBaseUrl > TRAINBENCH_SERVER_BASE_URL > hub default.
          400 without a credential, 502 on an upstream error. */
       const remoteListing = (
         load: (endpoint: { baseUrl: string; apiKey: string }) => Promise<Record<string, unknown>>,
@@ -6756,10 +6735,8 @@ if (req.method === 'POST' && !seg0) {
               return;
             }
             const id = `train-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-            /* remote trains LoRA only: the twinkle-server installs a named adapter on the resident base and has
-               no mechanism for full-parameter or trainable_tokens. Checked here so every caller is covered
-               (form, AI assistant, AutoResearch start_train). --tuner in the free extra args is rejected too:
-               it is appended after the structured flag and would win in argparse. */
+                        /* remote trains LoRA only (the twinkle-server installs a named adapter on the resident base); checked here so every caller is covered.
+               --tuner in the free extra args is rejected too: it is appended after the structured flag and would win in argparse. */
             if (params.mode === 'remote'
               && (tuner !== 'lora' || splitExtraArgs(extraArgs ?? '').some((a) => a === '--tuner' || a.startsWith('--tuner=')))) {
               res.statusCode = 400;
@@ -7529,16 +7506,8 @@ if (req.method === 'POST' && !seg0) {
         }
       });
       
-      /**
-        * Turn submission and viewing (page-side entry of the single-writer architecture):
-        * - POST /api/conv/:id/turn: submit a turn (single or multiple columns concurrently); the system block and tool-name list are assembled by the page from capsule state and sent with the request. The engine is the only executor; closing/refreshing the page does not affect turn completion.
-        * - GET /api/conv/:id/live: SSE subscription to the conversation's turn deltas (typewriter, tool results, turn completion). SSE disconnect only stops viewing; reconcile via GET /api/convs after reconnecting.
-        * - DELETE /api/conv/:id: delete the conversation (chats + all turn buckets).
-        * - POST /api/conv/:id/abort: stop button — abort the running turn submitted by this column's page.
-        * - POST /api/conv/:id/move: move buckets to a new model when switching models to continue (used by the home page comparison column).
-        * - GET /api/conv/:id: single conversation bucket reconciliation (lightweight pull after turn completion, against lost SSE events).
-        * - GET /api/conv/:id/history: assistant single-stream history ('*' bucket; legacy buckets migrated once).
-        */
+            /** Turn submission/viewing routes (single-writer: the engine is the only executor; closing/refreshing the page does not affect turn completion).
+       * SSE disconnect only stops viewing - reconcile via GET /api/convs after reconnecting; history reads the '*' bucket (legacy buckets migrated once). */
       server.middlewares.use('/api/conv', async (req, res) => {
         try {
           const segs = (req.url ?? '').split('?')[0].split('/').filter(Boolean);

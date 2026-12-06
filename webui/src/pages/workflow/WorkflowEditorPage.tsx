@@ -415,9 +415,8 @@ export function WorkflowEditorPage() {
   const [clusterAddress, setClusterAddress] = useState('');
   /** The resource declaration has been backfilled from the persisted graph: the session snapshot's stale declaration no longer overrides it (see the load effect) */
   const resourceFromGraph = useRef(false);
-  /* Remote resource: the models the server can train become suggestions of the model node's id field.
-     Endpoint follows the run declaration (the picker's server_url, else the settings default); in expo
-     mode the visitor's token must be present - it is sent per request and never stored server-side. */
+    /* Remote resource: server-trainable models become suggestions of the model node's id field; endpoint follows the run declaration (picker's server_url, else settings default).
+     In expo mode the visitor's token must be present - sent per request, never stored server-side. */
   const remoteSessionToken = msToken && msToken !== '***' ? msToken : '';
   const remoteModels = useRemoteModels(
     gpuSel.mode === 'remote' && (mode !== 'expo' || !!remoteSessionToken),

@@ -40,9 +40,8 @@ def main() -> None:
 
     results = []
     if args.mode == "rule":
-        # rule mode: rubric is JSON, minimal form {"expect": "expected"} mapping field names
-        # on each prediction row; exact match scores 1, otherwise 0. Subclass and override
-        # judge_row for richer rules.
+        # rule mode: rubric is JSON, minimal form {"expect": "expected"} mapping row field names; exact match scores 1, else 0.
+        # Subclass and override judge_row for richer rules.
         spec = json.loads(rubric)
         expect_field = spec.get("expect", "expected")
         pred_field = spec.get("predict", "prediction")
@@ -56,9 +55,8 @@ def main() -> None:
         for row in rows:
             results.append({"score": judge_row(row), "row": row})
     else:
-        # llm mode: one request per row asking for a 0-1 score under the rubric. Per-row
-        # failures record null; the overall score averages non-null rows. All-failed exits
-        # with an error instead of emitting a fake score.
+        # llm mode: one request per row for a 0-1 score under the rubric; per-row failures record null,
+        # the overall score averages non-null rows; all-failed exits with an error instead of a fake score.
         if not (args.api_base and args.model):
             fail("llm 模式需要 --api-base 与 --model")
         import urllib.request

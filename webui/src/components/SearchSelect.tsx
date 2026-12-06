@@ -54,13 +54,8 @@ export function SearchSelect({
   placeholder?: string;
   /** false = only option values allowed (e.g. a two-choice engine); the button is disabled when the input does not match */
   allowCustom?: boolean;
-  /*
-   * Caption rendered under the input (never inside it): when picking a local ckpt the
-   * pages write the base model / path into `value`, so the input alone cannot tell two
-   * checkpoints of one base model apart. The caption names the picked checkpoint; the
-   * page clears it by dropping the prop once the user edits the value.
-   * Not passed = no caption (existing behaviour unchanged).
-   */
+    /* Caption under the input (never inside): names the picked local checkpoint, since two ckpts of one base share the same value.
+     The page clears it by dropping the prop once the user edits the value; not passed = no caption. */
   display?: string;
   /** True while focused/typing, false after picking an option or on blur (the panel pauses remote probing on it). */
   onEditingChange?: (editing: boolean) => void;

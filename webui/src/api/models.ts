@@ -2,7 +2,7 @@
 
 /** Backend client for model config and chat. The backend is the swift-api middleware in the vite dev server (see vite.config.ts): config lives in ~/.trainbench/models.json on the running machine (TRAINBENCH_HOME overrides the root); keys only exist server-side: the list endpoint returns masks and chat is relayed by the server. */
 
-import { apiBase, sessionKeyHeader } from './base';
+import { apiBase, apiFetch, sessionKeyHeader } from './base';
 import { tStatic } from '../i18n/static';
 
 /** Model connection config. apiKey is always a mask or empty string on the frontend */
@@ -19,6 +19,8 @@ export interface ModelConfig {
   note?: string;
   /** Liveness probe result for local deploy entries (backend probes only entries whose note marks a swift deploy); remote APIs are not probed */
   alive?: boolean;
+  /** Exhibition mode: the entry belongs to this visitor's own in-memory connections (editable); machine-side entries are read-only */
+  own?: boolean;
 }
 
 export interface ChatMessage {
@@ -46,14 +48,15 @@ export interface ToolCall {
 }
 
 export async function listModels(): Promise<ModelConfig[]> {
-  const res = await fetch(apiBase() + '/api/models');
+  const res = await apiFetch(apiBase() + '/api/models');
   if (!res.ok) throw new Error(tStatic('api.loadModelsFailed', { status: res.status }));
   const data = (await res.json()) as { models: ModelConfig[] };
   return data.models;
 }
 
 export async function saveModel(config: ModelConfig): Promise<void> {
-  const res = await fetch(apiBase() + '/api/models', {
+  /* apiFetch carries the session token: in exhibition mode the server stores the entry under this visitor instead of the machine-side file */
+  const res = await apiFetch(apiBase() + '/api/models', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
@@ -62,7 +65,7 @@ export async function saveModel(config: ModelConfig): Promise<void> {
 }
 
 export async function deleteModel(id: string): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/models?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+  const res = await apiFetch(`${apiBase()}/api/models?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
   // Pass the server's rejection message through (e.g. 409 for a live deploy), same convention as saveModel
   if (!res.ok) throw new Error((await res.json()).error ?? tStatic('api.deleteFailed', { status: res.status }));
 }

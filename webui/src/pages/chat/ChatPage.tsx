@@ -701,6 +701,8 @@ export function ChatPage() {
      the hub id once pushed). Each turn sends the pick as adapter_uri; needs a credential - the
      machine-side key in normal mode, the session token in expo. */
   const [loraUri, setLoraUri] = useState('');
+  /* Whether the visitor chose an entry in the LoRA dropdown of this conversation: an untouched dropdown lets a connection's default LoRA apply (the proxy falls back to it), while the explicit 'no LoRA' pick sends an empty adapter_uri so the bare base model answers */
+  const [loraTouched, setLoraTouched] = useState(false);
   const sessionToken = token && token !== '***' ? token : '';
   const { loras: remoteLoras } = useRemoteLoras(launch !== 'expo' || !!sessionToken, {
     token: sessionToken,
@@ -896,15 +898,21 @@ export function ChatPage() {
     const base = modelConfigs.find((c) => c.id === single)?.model;
     /* twinkle:// uris and adapter_uri only mean something to a twinkle-server gateway: a local deployment of the same base model must not receive them */
     if (!base || !twinkleIds.has(single)) return [];
-    return remoteLoras
+    const picks = remoteLoras
       .filter((l) => l.baseModel === base)
       .flatMap((l) => [
         ...l.checkpoints.map((c) => remoteLoraOption(l, c)),
         /* The pushed copy outlives the server's checkpoint store */
         ...(l.hubModelId ? [{ value: l.hubModelId, label: l.hubModelId, hint: l.runId }] : []),
       ]);
+    /* The connection's default LoRA is in effect whenever nothing else is picked, so it must be selectable (and shown as selected) - listed first when the server's run list no longer has it */
+    const own = modelConfigs.find((c) => c.id === single)?.adapterUri;
+    if (own && !picks.some((o) => o.value === own)) return [{ value: own, label: own }, ...picks];
+    return picks;
   }, [modelConfigs, single, remoteLoras, twinkleIds]);
-  const activeLora = loraOptions.some((o) => o.value === loraUri) ? loraUri : '';
+  /* Selected LoRA: the visitor's pick, else the connection's default (the proxy applies it whenever the request names none) */
+  const ownLora = modelConfigs.find((c) => c.id === single)?.adapterUri ?? '';
+  const activeLora = loraOptions.some((o) => o.value === loraUri) ? loraUri : !loraTouched && loraOptions.some((o) => o.value === ownLora) ? ownLora : '';
   /* Radix items reject an empty value: the bare-model entry is this sentinel */
   const NO_LORA = 'base';
   const columnTurns = (modelId: string): ChatMessage[] => turns[activeConv]?.[modelId] ?? [];
@@ -1158,7 +1166,8 @@ export function ChatPage() {
       }
     }
 
-    /* The system block and tool name list are handed to the engine for assembly and execution (the engine builds tools by name; tool executions call the local HTTP API via apiBase(), the same execution surface as the browser). Tool name registry: buildTools in server/turnEngine.ts */
+    /* A selected LoRA is the model under test: the workbench persona, guides, skills and tools describe the assistant operating this workbench and would answer for it (a self-cognition model asked who it is introduces itself as the workbench assistant), so none of them travel while a LoRA is selected. The visitor's own base system prompt stays - that is their choice for the test. */
+    const testingLora = !compare && !!activeLora;
     const systemBlocks = [
       /* Replies follow the UI language: the instruction comes first and later mixed Chinese/English blocks do not change it */
       replyLanguageSystem(settings.locale),
@@ -1168,22 +1177,23 @@ export function ChatPage() {
       /* Research guide: always present in research mode (interview stage) or when the conversation is bound to a research session (loop stage) */
       ...((code || research) ? [RESEARCH_GUIDE] : []),
       ...(lessonsSystem ? [lessonsSystem] : []),
-      HOME_SYSTEM,
-      /* Workbench action guide: the right pointers for swift usage / dataset entry points / model choice / compute sharding */
-      WORKBENCH_GUIDE,
+      /* Workbench assistant context: only when the conversation is with the assistant itself, not with a LoRA under test */
+      ...(testingLora ? [] : [HOME_SYSTEM, WORKBENCH_GUIDE]),
       /* Skill docs are always injected on the home page (same role as task tools: inherent workbench context) */
-      ...(skillsSystem ? [skillsSystem] : []),
+      ...(testingLora || !skillsSystem ? [] : [skillsSystem]),
     ];
-    const toolNames = [
-      'read_skill',
-      'list_catalog',
-      'env_info',
-      'read_swift_source',
-      /* Conversations bound to a research session get the workspace tools: data preparation in the loop (writing preprocessing scripts, running Challenger components, inheriting and rewriting) relies on write_file/run_script and must not depend on the user remembering to turn on the 'Research' capsule, which may be off during an event wakeup */
-      ...((code || research) ? ['workspace', 'research'] : []),
-      ...(web ? ['web'] : []),
-      'home',
-    ];
+    const toolNames = testingLora
+      ? []
+      : [
+          'read_skill',
+          'list_catalog',
+          'env_info',
+          'read_swift_source',
+          /* Conversations bound to a research session get the workspace tools: data preparation in the loop (writing preprocessing scripts, running Challenger components, inheriting and rewriting) relies on write_file/run_script and must not depend on the user remembering to turn on the 'Research' capsule, which may be off during an event wakeup */
+          ...((code || research) ? ['workspace', 'research'] : []),
+          ...(web ? ['web'] : []),
+          'home',
+        ];
 
     sending.current = true;
     try {
@@ -1207,7 +1217,7 @@ export function ChatPage() {
           temperature: settings.chatDefaults.temperature,
           topP: settings.chatDefaults.topP,
           ...(!compare && activeLora ? { adapterUri: activeLora } : {}),
-          ...(!compare && !activeLora && modelConfigs.find((c) => c.id === single)?.adapterUri ? { adapterUri: '' } : {}),
+          ...(!compare && !activeLora && loraTouched && modelConfigs.find((c) => c.id === single)?.adapterUri ? { adapterUri: '' } : {}),
         },
       });
       if ('error' in r) {
@@ -1658,7 +1668,10 @@ export function ChatPage() {
                 {loraOptions.length > 0 && (
                   <SelectInput
                     value={activeLora || NO_LORA}
-                    onChange={(v) => setLoraUri(v === NO_LORA ? '' : v)}
+                    onChange={(v) => {
+                      setLoraTouched(true);
+                      setLoraUri(v === NO_LORA ? '' : v);
+                    }}
                     options={[{ value: NO_LORA, label: t('chat.noLora') }, ...loraOptions]}
                     className="w-72"
                   />

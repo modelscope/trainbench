@@ -80,6 +80,22 @@ function saveModels(models: StoredModel[]): void {
   writeFileSync(modelsFile(), JSON.stringify(models, null, 2));
 }
 
+/* Exhibition mode: model connections a visitor registered for themselves. models.json is a shared machine file, so these live in process memory only, keyed by the credential fingerprint - never written to disk, gone after a restart (same lifetime as the expo conversation store). */
+const visitorModels = new Map<string, StoredModel[]>();
+
+/** Model config for one owner: machine-side entries win, then the visitor's own. `owner` is a credential fingerprint (researchOwnerOf); creation rejects an id that already exists in models.json, so a visitor can never shadow a machine-side entry. */
+function resolveModelForOwner(id: string, owner?: string): StoredModel | undefined {
+  const machine = loadModels().find((m) => m.id === id);
+  if (machine) return machine;
+  if (launchMode() !== 'expo' || !owner || owner === 'machine') return undefined;
+  return (visitorModels.get(owner) ?? []).find((m) => m.id === id);
+}
+
+/** Same, from a request credential (empty = machine-side credentials). */
+function resolveModel(id: string, key?: string): StoredModel | undefined {
+  return resolveModelForOwner(id, key ? researchOwnerOf(key) : undefined);
+}
+
 /* Global TrainBench preferences, persisted machine-side in the same ~/.trainbench directory as models.json. Holds UI prefs, pythonPath, default chat sampling and the system prompt library; the internal structure of systemPrompts is defined by the frontend and passed through opaquely. */
 function trainbenchSettingsFile(): string {
   return join(swiftHome(), 'trainbench-settings.json');
@@ -471,7 +487,7 @@ function publicOf<T extends { proc?: unknown }>(t: T): Omit<T, 'proc'> {
   return rest;
 }
 
-/* Model/dataset candidates for the searchable dropdowns on the creation page. Source of truth: swift's two registries, swift.model.MODEL_MAPPING (expanding each ModelMeta's model_groups into all hub ids, growing automatically as swift adds models) and swift.dataset.loader.DATASET_MAPPING (dataset ids + tags; a fire-emoji tag marks datasets highlighted in the legacy docs). Probed once and cached; models already in the local modelscope cache are merged in with a cached hint. On probe failure (broken python env) it degrades to an empty list, and the dropdown still accepts free input. */
+/* Model/dataset candidates for the searchable dropdowns on the creation page. Source of truth: swift's two registries, swift.model.MODEL_MAPPING (expanding each ModelMeta's model_groups into all hub ids, growing automatically as swift adds models) and swift.dataset.loader.DATASET_MAPPING (dataset ids + tags; a fire-emoji tag marks datasets highlighted in the legacy docs). A hub id registered in several groups or under several loaders is listed once (tags merged) or under its registry key. Probed once and cached; models already in the local modelscope cache are merged in with a cached hint. A hub id shared by several registered loaders (one repo, one preprocessor per task) is listed under each loader's registry key instead, with the hub id kept as a search hint: swift resolves a bare hub id to the last loader registered over it, whichever entry the picker meant. On probe failure (broken python env) it degrades to an empty list, and the dropdown still accepts free input. */
 interface CatalogEntry {
   id: string;
   /** Model: model_type from the registry; dataset: none */
@@ -479,6 +495,8 @@ interface CatalogEntry {
   tags: string[];
   /** Downloaded to the local cache (set for both registry and non-registry entries); models only */
   cached?: boolean;
+  /** Datasets listed under a registry key: the hub repo the loaders over it share */
+  hub?: string;
 }
 
 let catalogCache: { models: CatalogEntry[]; datasets: CatalogEntry[] } | null = null;
@@ -487,7 +505,7 @@ const CATALOG_PROBE =
   'import json, os\n' +
   'use_hf = os.environ.get("USE_HF", "0").lower() in ("1", "true", "yes")\n' +
   'from swift.model import MODEL_MAPPING\n' +
-  'models = []\n' +
+  'models = {}\n' +
   'for model_type, meta in MODEL_MAPPING.items():\n' +
   '    tags = list(getattr(meta, "tags", None) or [])\n' +
   '    for group in (getattr(meta, "model_groups", None) or []):\n' +
@@ -496,14 +514,22 @@ const CATALOG_PROBE =
   '            first, second = ("hf_model_id", "ms_model_id") if use_hf else ("ms_model_id", "hf_model_id")\n' +
   '            mid = getattr(model, first, None) or getattr(model, second, None)\n' +
   '            if mid:\n' +
-  '                models.append({"id": mid, "modelType": model_type, "tags": tags})\n' +
+  '                # one hub repo can sit in several registry groups: the id is what the command line takes, so it is listed once, tags merged\n' +
+  '                row = models.setdefault(mid, {"id": mid, "modelType": model_type, "tags": []})\n' +
+  '                row["tags"] = sorted(set(row["tags"]) | set(tags))\n' +
+  'models = list(models.values())\n' +
   'from swift.dataset.loader import DATASET_MAPPING\n' +
-  'datasets = []\n' +
+  'rows = []\n' +
   'for key, meta in DATASET_MAPPING.items():\n' +
   '    fallback = key[0] if isinstance(key, tuple) else str(key)\n' +
   '    did = (getattr(meta, "hf_dataset_id", None) if use_hf else getattr(meta, "ms_dataset_id", None)) or fallback\n' +
   '    if did:\n' +
-  '        datasets.append({"id": did, "tags": list(getattr(meta, "tags", None) or [])})\n' +
+  '        rows.append((did, fallback, list(getattr(meta, "tags", None) or [])))\n' +
+  '# a hub id several loaders share (one repo, one preprocessor per task) resolves to the last one registered, so it is replaced by the registry key\n' +
+  'counts = {}\n' +
+  'for did, _, _ in rows:\n' +
+  '    counts[did] = counts.get(did, 0) + 1\n' +
+  'datasets = [dict(id=fallback, tags=tags, hub=did) if counts[did] > 1 else dict(id=did, tags=tags) for did, fallback, tags in rows]\n' +
   'print(json.dumps({"models": models, "datasets": datasets}))\n';
 
 const DATASET_PREVIEW_PROBE = "import sys, json\nds, n = sys.argv[1], int(sys.argv[2])\nfrom swift.dev.dataset.loader import load_dataset\ntrain, _ = load_dataset([ds], streaming=True)\nrows = []\nfor i, row in enumerate(train):\n    if i >= n: break\n    rows.append(row if isinstance(row, dict) else {'value': str(row)})\nprint(json.dumps({'rows': rows, 'truncated': len(rows) >= n}, ensure_ascii=False, default=str))\n";
@@ -1321,7 +1347,7 @@ function listEvalDatasets(): Promise<
 async function runEvalChain(task: EvalTask): Promise<void> {
   task.status = 'running';
   /* Local direct-eval mode bypasses models.json (no key, no url); api mode is unchanged */
-  const apiKey = task.local ? undefined : task.remote ? task.remote.apiKey : loadModels().find((m) => m.id === task.modelId)?.apiKey;
+  const apiKey = task.local ? undefined : task.remote ? task.remote.apiKey : resolveModelForOwner(task.modelId, task.owner)?.apiKey;
   for (let i = 0; i < task.items.length; i++) {
     if (task.status !== 'running') return;
     const item = task.items[i];
@@ -1840,6 +1866,12 @@ function isTwinkleEndpoint(baseUrl: string): boolean {
   const base = baseUrl.replace(/\/+$/, '');
   const roots = [...Object.values(TWINKLE_BASES), remoteEndpointPref().baseUrl.replace(/\/+$/, '')].filter(Boolean);
   return roots.some((root) => base === root || base.startsWith(`${root}/api/v1`));
+}
+
+/** OpenAI-compatible base of a twinkle-server gateway: --eval_url is handed to an OpenAI client verbatim, and the gateway serves chat/completions under its /api/v1 route prefix (the swift remote-training client appends that prefix itself). The bare gateway root therefore gets the prefix here; an address that already carries /v1 or /api/v1 is used as is. */
+function twinkleOpenAiBase(baseUrl: string): string {
+  const base = baseUrl.replace(/\/+$/, '');
+  return /\/(api\/)?v1$/.test(base) ? base : `${base}/api/v1`;
 }
 
 /** Effective remote endpoint of a task: task-level server_* params override the global preference, which overrides the hub default; null when not remote */
@@ -3319,7 +3351,7 @@ function startResearchEval(
     modelId: `research:${session.id}`,
     name: `研究 ${session.id.slice(-6)} · ${parsed.name}${parsed.subset ? ` (${parsed.subset})` : ''}`,
     model: remote?.model || session.baseModel,
-    baseUrl: remote ? remote.baseUrl.replace(/\/+$/, '') : '',
+    baseUrl: remote ? twinkleOpenAiBase(remote.baseUrl) : '',
     items: [
       {
         dataset: parsed.name,
@@ -4243,11 +4275,12 @@ function swiftApiPlugin(): Plugin {
         const inner = globalThis.fetch;
         globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
           const key = currentVisitorKey();
-          /* Non-ASCII tokens cannot travel in a header (fetch throws before the request leaves) */
-          if (!key || !/^[\x21-\x7e]+$/.test(key)) return inner(input, init);
           const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
           const port = globals.__TRAINBENCH_PORT__ ?? 5180;
-          if (!url.startsWith(`http://127.0.0.1:${port}`) && !url.startsWith(`http://localhost:${port}`)) {
+          const loopback = url.startsWith(`http://127.0.0.1:${port}`) || url.startsWith(`http://localhost:${port}`);
+          /* Non-ASCII tokens cannot travel in a header (fetch throws before the request leaves) */
+          if (!key || !/^[\x21-\x7e]+$/.test(key)) return inner(input, init);
+          if (!loopback) {
             return inner(input, init);
           }
           const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
@@ -4287,7 +4320,7 @@ function swiftApiPlugin(): Plugin {
           }
           writeConvs(chats, c.turns);
         },
-        loadModel: (modelId) => loadModels().find((m) => m.id === modelId),
+        loadModel: (modelId) => resolveModel(modelId, currentVisitorKey()),
         /* Sampling defaults only: the reply-length cap left the settings page, and a maxTokens left in an old settings file must not keep capping the turns that no longer send the field */
         chatDefaults: () => {
           const d = (loadTrainbenchSettings() as { chatDefaults?: { temperature?: number; topP?: number } }).chatDefaults;
@@ -4344,9 +4377,9 @@ function swiftApiPlugin(): Plugin {
             if (!session.convId || !session.modelId) continue;
             if (!session.events?.length && !convEvents.get(session.convId)?.length) continue;
             if (engine.busyConv(session.convId)) continue;
-            const m = loadModels().find((x) => x.id === session.modelId);
-            /* Exhibition mode: the model may exist only as an MS default id behind the visitor's token (no models.json entry), so that token is enough to run the turn */
             const sessionKey = convKeys.get(session.convId);
+            /* Exhibition mode: the model may exist only as an MS default id behind the visitor's token (no models.json entry) or as a connection the visitor registered themselves, so that token is enough to run the turn */
+            const m = resolveModel(session.modelId, sessionKey);
             if (!sessionKey && (!m?.baseUrl || !m?.apiKey)) continue; /* MS token models without a token: events stay queued */
             /* Taking events moves into prepare after the engine lock is acquired: in the race window between tick and page submit, events cannot be 'taken then dropped' (runWakeupTurn returning false = not taken, not run; events stay queued and retry next tick). */
             const accepted = engine.runWakeupTurn(session.convId, session.modelId, async () => {
@@ -4368,8 +4401,8 @@ function swiftApiPlugin(): Plugin {
             const model = queue.find((e) => e.modelId)?.modelId;
             if (!model) continue;
             if (engine.busy(conv, model)) continue;
-            const m = loadModels().find((x) => x.id === model);
             const convKey = convKeys.get(conv);
+            const m = resolveModel(model, convKey);
             if (!convKey && (!m?.baseUrl || !m?.apiKey)) continue;
             /* Events are taken inside the engine lock (same as above: failing to acquire the lock = events not taken, zero loss) */
             engine.runWakeupTurn(conv, model, () => {
@@ -4409,15 +4442,73 @@ function swiftApiPlugin(): Plugin {
                 return { ...mask(m), alive };
               }),
             );
+            /* Exhibition mode: the visitor's own connections follow the machine-side ones, marked so the page can tell which are editable */
+            const own = launchMode() === 'expo'
+              ? (visitorModels.get(researchOwnerOf(visitorKey(req))) ?? []).map((m) => ({ ...mask(m), own: true }))
+              : [];
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ models }));
+            res.end(JSON.stringify({ models: [...models, ...own] }));
             return;
           }
-          /* Demo mode forbids writes: multiple users share the host machine and its models.json is a shared surface - any write would leak into someone else's session. The list is still readable (read-only display); create/delete return 403. */
+          /* Exhibition mode: a visitor creates/edits/deletes their own connections (process memory, per credential); the machine-side file stays read-only, so writing or deleting a machine entry is still refused. */
           if (launchMode() === 'expo' && (req.method === 'POST' || req.method === 'DELETE')) {
-            res.statusCode = 403;
+            const key = visitorKey(req);
+            if (!key) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: '展览模式需要访客令牌（x-swift-api-key）' }));
+              return;
+            }
+            const owner = researchOwnerOf(key);
+            const mine = visitorModels.get(owner) ?? [];
+            const machine = loadModels();
+            if (req.method === 'POST') {
+              const body = (await readJsonBody(req)) as StoredModel;
+              const id = String(body.id ?? '').trim();
+              if (!id || !body.baseUrl || !body.model) {
+                res.statusCode = 400;
+                res.setHeader('Content-Type', 'application/json');
+                res.end(JSON.stringify({ error: 'id / baseUrl / model 必填' }));
+                return;
+              }
+              if (machine.some((m) => m.id === id)) {
+                res.statusCode = 409;
+                res.setHeader('Content-Type', 'application/json');
+                res.end(JSON.stringify({ error: `连接名 ${id} 已被运行机器上的配置占用，请换一个名字` }));
+                return;
+              }
+              const prev = mine.find((m) => m.id === id);
+              /* An empty or masked key keeps the stored value (no need to retype the key when editing); only known fields are stored, so UI flags from the page never reach the registry */
+              const apiKey = body.apiKey && body.apiKey !== MASK ? body.apiKey : prev?.apiKey ?? '';
+              const next: StoredModel = {
+                id,
+                baseUrl: String(body.baseUrl).trim(),
+                model: String(body.model).trim(),
+                apiKey,
+                ...(body.adapterUri ? { adapterUri: String(body.adapterUri) } : {}),
+                ...(body.note ? { note: String(body.note) } : {}),
+              };
+              visitorModels.set(owner, prev ? mine.map((m) => (m.id === id ? next : m)) : [...mine, next]);
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ ok: true }));
+              return;
+            }
+            const id = url.searchParams.get('id') ?? '';
+            if (machine.some((m) => m.id === id)) {
+              res.statusCode = 403;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: '展览模式不修改运行机器上的模型配置' }));
+              return;
+            }
+            if (!mine.some((m) => m.id === id)) {
+              res.statusCode = 404;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: 'unknown model' }));
+              return;
+            }
+            visitorModels.set(owner, mine.filter((m) => m.id !== id));
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不保存配置到运行机器' }));
+            res.end(JSON.stringify({ ok: true }));
             return;
           }
           if (req.method === 'POST') {
@@ -4901,7 +4992,7 @@ function swiftApiPlugin(): Plugin {
               res.end(JSON.stringify({ error: '远端网关评测需要 remote.baseUrl 与 remote.model' }));
               return;
             }
-            const config = local || remote ? undefined : loadModels().find((m) => m.id === body.modelId);
+            const config = local || remote ? undefined : resolveModel(String(body.modelId), visitorKey(req));
             if (!local && !remote && !config) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'application/json');
@@ -4939,7 +5030,7 @@ function swiftApiPlugin(): Plugin {
               id,
               modelId: local ? `local:${local.model}` : remote ? `remote:${remote.model}` : config!.id,
               model: local ? local.model : remote ? remote.model : config!.model,
-              baseUrl: local ? '' : remote ? remote.baseUrl : config!.baseUrl.replace(/\/+$/, ''),
+              baseUrl: local ? '' : remote ? twinkleOpenAiBase(remote.baseUrl) : config!.baseUrl.replace(/\/+$/, ''),
               items,
               current: 0,
               status: 'starting',
@@ -7258,10 +7349,18 @@ if (req.method === 'POST' && !seg0) {
             }
             /* Budget backstop: iterations only grow through this endpoint (shared by platform-evaluation scoring and custom-harness manual scoring), so exceeding the budget must be intercepted here — relying on the check at the evaluation site lets a custom evaluation bypass it (observed budget 4 running 8 rounds). done/stopped are terminal states settled by the model and left untouched; dedupe uses prevStatus from before applying the body — the body's status overwrites the previous round's escalated back to a non-terminal state, so judging by the post-apply state would intercept repeatedly; when the user raises budget to continue, length is naturally back within the limit and is allowed. */
             let sessionOut = updated;
+            /* The latest round still in flight: its training / evaluation has not reported back yet. The budget verdict waits for that result - escalating here is a terminal state, and the watcher only follows training/evaluating sessions, so the completion event would be dropped and the round's checkpoint never delivered (observed with a 1-round budget: the model records the iteration right after start_train and the session went terminal while the training was still running) */
+            const latest = updated.iterations[updated.iterations.length - 1];
+            const latestTrain = latest?.trainTaskId ? trainTasks.get(latest.trainTaskId) : undefined;
+            const latestEval = latest?.evalTaskId ? evalTasks.get(latest.evalTaskId) : undefined;
+            const roundInFlight =
+              (latestTrain && latestTrain.status === 'running') ||
+              (latestEval && (latestEval.status === 'running' || latestEval.status === 'starting'));
             if (
               prevStatus !== 'escalated' &&
               updated.status !== 'done' &&
               updated.status !== 'stopped' &&
+              !roundInFlight &&
               updated.iterations.length >= updated.budget.maxIterations
             ) {
               const saveReminder = scriptSaveReminder(seg0);
@@ -7784,7 +7883,10 @@ if (req.method === 'POST' && !seg0) {
           const rawSessionKey = typeof headerKey === 'string' ? headerKey : '';
           const sessionKey = rawSessionKey === MASK ? '' : rawSessionKey;
           const serverMsToken = String(loadTrainbenchSettings().msToken ?? '').trim();
-          let config = loadModels().find((m) => m.id === body.model);
+          const machineConfig = loadModels().find((m) => m.id === body.model);
+          /* Exhibition mode: a connection this visitor registered for themselves */
+          const ownConfig = machineConfig ? undefined : resolveModel(String(body.model), sessionKey);
+          let config = machineConfig ?? ownConfig;
           if (!config && (sessionKey || serverMsToken)) {
             const ms = (await listMsDefaultModels(sessionKey || serverMsToken)).models.find((m) => m.model === body.model);
             if (ms) {
@@ -7801,8 +7903,9 @@ if (req.method === 'POST' && !seg0) {
              file or MS_TOKEN env); other endpoints keep their own configured key. */
           const isMsInference = config.baseUrl.replace(/\/+$/, '') === MS_INFERENCE_BASE.replace(/\/+$/, '');
           /* twinkle-server gateways take the remote-training credential instead (server key or MS token) */
+          /* A connection that carries its own key authenticates with it - a visitor's own connection, or a machine-side one whose endpoint needs its own credential (sending the visitor's ModelScope token to a third-party endpoint only yields a 401). The session token fills the gap for entries without a key: MS default models, and admin entries left keyless so visitors authenticate with their own token. */
           const apiKey =
-            sessionKey || config.apiKey || (isMsInference ? serverMsToken : isTwinkleEndpoint(config.baseUrl) ? remoteEndpointPref().apiKey : '');
+            config.apiKey || sessionKey || (isMsInference ? serverMsToken : isTwinkleEndpoint(config.baseUrl) ? remoteEndpointPref().apiKey : '');
           const { model: _id, ...openaiBody } = body;
           /* adapter_uri: a LoRA named by the request wins over the connection's default */
           /* The request's choice wins, '' included (the bare base model over a connection default) */

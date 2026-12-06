@@ -153,6 +153,11 @@ export function trainTaskLabel(t: TrainTaskInfo): string {
   return `${t.model} · ${t.taskType}${t.taskType === 'rl' && t.params.rl_type ? `:${t.params.rl_type}` : ''} · ${t.tuner} · ${t.datasets[0] ?? ''}${t.datasets.length > 1 ? tStatic('api.moreDatasets', { n: t.datasets.length }) : ''}`;
 }
 
+/** One spawn argument as a terminal word: an argument holding whitespace or a shell metacharacter is single-quoted, and a quote inside it is written the POSIX way (close the run, an escaped quote, reopen), so the pasted command hands the CLI the same argument the task was spawned with. */
+function shellWord(arg: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
 /** Create command: args are the full spawn args assembled by the backend at creation (spawn and display share one source). For the CLI shape the leading -m swift.dev.cli.<taskType> is rewritten into a user-readable command; for the code shape args is the script file itself, shown as `python <file>`. */
 export function trainCreateCommand(t: TrainTaskInfo): string {
   if (t.taskType === 'code') {
@@ -162,7 +167,7 @@ export function trainCreateCommand(t: TrainTaskInfo): string {
     `${t.rayAddress ? `RAY_ADDRESS=${t.rayAddress} ` : ''}USE_SWIFT_V5=1 swift ${t.taskType}`,
     ...t.args
       .slice(2)
-      .map((a) => `    ${a}`),
+      .map((a) => `    ${shellWord(a)}`),
   ].join(' \\\n');
 }
 

@@ -16,6 +16,8 @@ export interface CatalogEntry {
   tags: string[];
   /** Models absent from the registry, present only in the local cache */
   cached?: boolean;
+  /** Datasets listed under a registry key: the hub repo the loaders over it share (several loaders over one hub id differ only by preprocessor, and the bare hub id would resolve to whichever was registered last) */
+  hub?: string;
 }
 
 export async function listCatalog(): Promise<{ models: CatalogEntry[]; datasets: CatalogEntry[] }> {
@@ -172,8 +174,8 @@ export async function listRemoteLoras(opts: RemoteListingOpts = {}): Promise<{ b
   return { baseUrl: body.baseUrl, loras: Array.isArray(body.loras) ? body.loras : [] };
 }
 
-/** Dataset entry -> search dropdown candidate (hint shows tags; the fire icon marks datasets flagged important by legacy docs) */
+/** Dataset entry -> search dropdown candidate (hint shows the hub repo a registry key stands for, then tags; the fire icon marks datasets flagged important by legacy docs; the hint is searched too, so typing the hub repo finds the loaders over it) */
 export function datasetOption(d: CatalogEntry): { value: string; hint?: string } {
-  const hint = d.tags.slice(0, 3).join(' · ');
+  const hint = [d.hub, ...d.tags.slice(0, 3)].filter(Boolean).join(' · ');
   return { value: d.id, ...(hint ? { hint } : {}) };
 }

@@ -9,13 +9,13 @@ import { Input } from '@/components/ui/input';
 import { useT } from '@/i18n';
 import { useSettings } from '@/settings/SettingsContext';
 
-/** 'Already prompted' flag (non-sensitive, stored in localStorage; the token itself never reaches the browser) */
+/** 'Already prompted' flag (non-sensitive), kept per TAB: in expo mode the token itself lives in the tab's sessionStorage and is gone when the tab closes, so a browser-level flag would prompt once per browser and leave every later tab without a token and without the prompt -- chat still works on the machine-side connections, and the first remote training / Auto Research request is rejected for a missing token. */
 const INTRO_KEY = 'trainbench.token-intro';
 
 /** Page to obtain a ModelScope personal access token */
 const TOKEN_URL = 'https://modelscope.cn/my/myaccesstoken';
 
-/** Token guidance for demo mode (local mode uses the TourDialog tour, not this): shown when the token is empty and it has not been prompted before - explains what the PAT is for (default model for research chats, Tinker service), gives the link, and states that everything works without one. First time only; skippable; configurable later in settings. */
+/** Token guidance for demo mode (local mode uses the TourDialog tour, not this): shown when the token is empty and it has not been prompted before - explains what the PAT is for (default model for research chats, Tinker service), gives the link, and states what works without one. Once per tab while the token is empty; skippable; configurable later in settings. */
 export function TokenIntroDialog() {
   const { t } = useT();
   const { settings, update, loaded, mode } = useSettings();
@@ -25,7 +25,7 @@ export function TokenIntroDialog() {
   useEffect(() => {
     if (mode !== 'expo' || !loaded || settings.msToken) return;
     try {
-      if (localStorage.getItem(INTRO_KEY)) return;
+      if (sessionStorage.getItem(INTRO_KEY)) return;
     } catch {
       /* Storage restricted: don't show again in this session (the in-memory flag is the open state itself) */
     }
@@ -34,7 +34,7 @@ export function TokenIntroDialog() {
 
   const close = () => {
     try {
-      localStorage.setItem(INTRO_KEY, '1');
+      sessionStorage.setItem(INTRO_KEY, '1');
     } catch {
       /* Same as above */
     }

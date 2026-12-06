@@ -8,7 +8,10 @@ export interface VisitorContext {
   key: string;
 }
 
-export const visitorStore = new AsyncLocalStorage<VisitorContext>();
+/* One store for the whole process: a vite config reload re-evaluates this module, and a module-level instance would leave the fetch wrapper (installed by the previous module instance) reading a store that the new turn engine never writes - every loopback tool call would then lose the visitor's token. */
+const globals = globalThis as { __TRAINBENCH_VISITOR_STORE__?: AsyncLocalStorage<VisitorContext> };
+export const visitorStore: AsyncLocalStorage<VisitorContext> =
+  (globals.__TRAINBENCH_VISITOR_STORE__ ??= new AsyncLocalStorage<VisitorContext>());
 
 /** Token of the turn running on this async chain (empty outside a turn) */
 export function currentVisitorKey(): string {

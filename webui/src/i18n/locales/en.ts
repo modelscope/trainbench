@@ -995,7 +995,7 @@ export const en: Partial<MessageTable> = {
   /* ---------- model configs page ---------- */
   'md.errRequired': 'Name, Base URL, and model name are all required',
   'md.title': 'Model configs',
-  'md.descExpo': 'Expo mode: default models authenticate via the login session (no key on disk); the machine configs below are read-only',
+  'md.descExpo': 'Expo mode: default models authenticate via the login session (no key on disk); connections you add live in this server\'s memory only (isolated by your token, never written to the runtime machine, gone after a restart), while the machine configs are read-only',
   'md.descNormal': 'Model configs are stored on this machine',
   'md.add': 'Add model',
   'md.nameHint': 'Name shown in the chat dropdown',
@@ -1490,7 +1490,7 @@ export const en: Partial<MessageTable> = {
   'token.introDesc': 'With a token you can chat with ModelScope default models for research and use the Tinker remote training service, without configuring API keys individually.',
   'token.introPlaceholder': 'Paste your access token (ms-…)',
   'token.introGet': 'Get a token on ModelScope',
-  'token.introOptional': 'Optional — locally deployed models and other APIs with your own key work out of the box; you can add the token anytime in Settings.',
+  'token.introOptional': 'Optional for chat (the model connections on this machine work without it); remote training, evaluation and Auto Research need it and are rejected without one. The token stays in this tab only; add it anytime in Settings.',
   'token.introSave': 'Save',
   'token.introSkip': 'Not now',
   'token.introSaved': 'Token saved',

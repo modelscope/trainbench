@@ -2,7 +2,7 @@
 
 /** Browser-side client of the turn engine (single-writer architecture): submit turns, subscribe to SSE deltas, stop/delete/move buckets. Turns execute on the server - the browser only submits and watches; refresh or close does not affect a running turn, and after reconnecting the single-conversation bucket reconciliation fills in missed deltas. */
 
-import { apiBase, sessionKeyHeader } from './base';
+import { apiBase, apiFetch, sessionKeyHeader } from './base';
 import type { ChatMessage, ToolCall } from './models';
 
 /** Dynamic tool definition submitted by the page (isomorphic to PageToolSpec in server/turnEngine.ts; mirrored here because type-only cannot be shared across ends) */
@@ -58,7 +58,8 @@ export interface TurnLiveEvent {
 }
 
 export async function submitTurn(conv: string, payload: TurnSubmitPayload): Promise<{ turnId: string } | { error: string }> {
-  const res = await fetch(`${apiBase()}/api/conv/${encodeURIComponent(conv)}/turn`, {
+  /* apiFetch adds the registered session token when the payload has none: in exhibition mode the header is the visitor's identity for the research/train/eval APIs the turn's tools call, so it must travel even when the selected model carries its own key (payload.apiKey is only the model credential). */
+  const res = await apiFetch(`${apiBase()}/api/conv/${encodeURIComponent(conv)}/turn`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

@@ -996,8 +996,9 @@ export function WorkflowEditorPage() {
 
   /** Release the resident session: terminate the source, close the model/samplers/tools, return the GPU. This is where the cost of resident sessions and resources (not released on refresh) is paid off. Submitting with the same key after release rebuilds the session; a running session must be stopped first. */
   const releaseSession = () => {
-    if (!activeRun.current || runState === 'running') return;
-    const id = activeRun.current.id;
+    /* The button outlives the run: a run's end clears activeRun (the poll stops) while runId is kept for the output preview, so the session id is read from whichever is live -- reading only activeRun made the click a silent no-op on every ended run, and a session that has run is never reaped otherwise. */
+    const id = activeRun.current?.id ?? runId;
+    if (!id || runState === 'running') return;
     stopPoll();
     releaseWorkflowSession(id)
       .then(() => {

@@ -1,6 +1,6 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { migrateSystemPrompts, PRESET_SYSTEM_PROMPTS, type SystemPromptsState } from '@/store/systemPrompts';
 import { defaultColorSchemes, normalizeColorSchemes, type ColorSchemes } from '@/theme/palettes';
 import { setFlowsExpoMode } from '@/api/flows';
@@ -217,8 +217,8 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     }
   }, [settings, loaded, mode]);
 
-  /* Relay the visitor's token to the api layer: research / training / eval calls made by this tab carry it, so the server attributes them to this visitor. Normal mode sends nothing (machine-side credentials) */
-  useEffect(() => {
+  /* Relay the visitor's token to the api layer: research / training / eval calls made by this tab carry it, so the server attributes them to this visitor. Normal mode sends nothing (machine-side credentials). A layout effect on purpose: children's passive effects run before their parents' passive effects, so a plain effect here would register the token one commit after the page's own listModels() - in expo the visitor's own connections would then never show in the chat model menu. */
+  useLayoutEffect(() => {
     setSessionToken(mode === 'expo' ? settings.msToken : '');
   }, [settings.msToken, mode]);
 

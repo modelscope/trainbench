@@ -993,7 +993,7 @@ export const zh = {
   /* ---------- Model config page ---------- */
   'md.errRequired': '名称、Base URL、模型名三项必填',
   'md.title': '模型配置',
-  'md.descExpo': '展览模式：默认模型随登录会话鉴权（key 不落盘），下方机器配置只读',
+  'md.descExpo': '展览模式：默认模型随登录会话鉴权（key 不落盘）；你自己新增的连接只存在于本次服务内存里（按你的令牌隔离，不写运行机器，服务重启即失效），机器上的配置只读',
   'md.descNormal': '模型配置存储于本机，无安全问题',
   'md.add': '新增模型',
   'md.nameHint': '对话页下拉里显示的名字',
@@ -1488,7 +1488,7 @@ export const zh = {
   'token.introDesc': '填入后可直接使用 ModelScope 默认模型进行 research 对话，并访问 Tinker 远端训练服务，无需逐个配置 API key。',
   'token.introPlaceholder': '粘贴访问令牌（ms-…）',
   'token.introGet': '前往 ModelScope 获取令牌',
-  'token.introOptional': '不填也完全可用：本地部署的模型、自配 API key 的其他模型均可直接使用本 TrainBench；令牌随时可在设置页配置。',
+  'token.introOptional': '不填也能对话（使用这台机器上已有的模型连接）；远端训练、评测和 Auto Research 需要令牌，没有令牌时会被拒绝。令牌只保留在当前标签页，随时可在设置页填写。',
   'token.introSave': '保存',
   'token.introSkip': '暂不配置',
   'token.introSaved': '令牌已保存',

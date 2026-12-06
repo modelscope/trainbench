@@ -115,13 +115,13 @@ export function SettingsPage() {
   const [dataRoots, setDataRoots] = useState<string[]>([]);
   const [rootInput, setRootInput] = useState('');
 
-  /* Model configs (machine-side models.json, same rule as the search key): read by the chat page dropdown. Local services started by the deploy page are registered/removed there (note 'swift deploy') and not shown here - the list only shows manually registered OpenAI-compatible connections. Machine-side is read-only in expo mode (writes return 403). */
+  /* Model configs: machine-side models.json entries (same rule as the search key) plus, in expo mode, the connections this visitor registered for themselves (server-side process memory, marked own). Local services started by the deploy page are registered/removed there (note 'swift deploy') and not shown here - the list only shows manually registered OpenAI-compatible connections. Machine-side entries stay read-only in expo mode (the server refuses those writes). */
   const [models, setModels] = useState<ModelConfig[]>([]);
   const [draft, setDraft] = useState<Draft | null>(null);
   const manualModels = models.filter((m) => m.note !== 'swift 部署');
-  /* Remote LoRA checkpoints (twinkle-server): "add from LoRA list" turns one into a connection to its server's OpenAI endpoint - the base model with adapter_uri. Auth is the machine-side key, so normal mode only (expo keeps models.json read-only anyway). */
+  /* Remote LoRA checkpoints (twinkle-server): "add from LoRA list" turns one into a connection to its server's OpenAI endpoint - the base model with adapter_uri. Needs a credential: the machine-side key in normal mode, the session token in expo. */
   const sessionToken = settings.msToken && settings.msToken !== '***' ? settings.msToken : '';
-  const { baseUrl: loraServer, loras: remoteLoras } = useRemoteLoras(mode !== 'expo', {
+  const { baseUrl: loraServer, loras: remoteLoras } = useRemoteLoras(mode !== 'expo' || !!sessionToken, {
     token: sessionToken,
     base: settings.serverBaseUrl,
   });
@@ -538,22 +538,20 @@ export function SettingsPage() {
           collapsible
           extra={t('settings.modelsCount', { n: manualModels.length })}
         >
-          {mode !== 'expo' && (
-            <div className="border-border/60 flex items-center border-b px-0.5 py-3.5">
-              <Button size="sm" variant="outline" onClick={() => setDraft({ ...EMPTY_DRAFT })}>
-                <Plus /> {t('md.add')}
-              </Button>
-              {loraPicks.length > 0 && (
-                <SelectInput
-                  value=""
-                  onChange={addLoraModel}
-                  options={loraPicks}
-                  placeholder={t('md.addFromLora')}
-                  className="h-8 w-56"
-                />
-              )}
-            </div>
-          )}
+          <div className="border-border/60 flex items-center border-b px-0.5 py-3.5">
+            <Button size="sm" variant="outline" onClick={() => setDraft({ ...EMPTY_DRAFT })}>
+              <Plus /> {t('md.add')}
+            </Button>
+            {loraPicks.length > 0 && (
+              <SelectInput
+                value=""
+                onChange={addLoraModel}
+                options={loraPicks}
+                placeholder={t('md.addFromLora')}
+                className="h-8 w-56"
+              />
+            )}
+          </div>
           {draft && (
             <div className="border-border/60 border-b px-0.5 py-3.5">
               <div className="border-border bg-card flex flex-col gap-4 rounded-xl border p-4">
@@ -631,8 +629,8 @@ export function SettingsPage() {
                   {m.note ? ` · ${m.note}` : ''}
                 </div>
               </div>
-              {/* Machine configs are read-only in demo mode: no edit/delete (the server also returns 403 as a second guard) */}
-              {mode !== 'expo' && (
+              {/* Machine-side entries are read-only in expo mode (the server refuses those writes as a second guard); the visitor's own entries are editable */}
+              {(mode !== 'expo' || m.own) && (
                 <div className="flex flex-none gap-1">
                   <Button
                     variant="ghost"

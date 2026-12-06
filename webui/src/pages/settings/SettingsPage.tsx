@@ -479,7 +479,7 @@ export function SettingsPage() {
               className="w-64"
             />
           </Row>
-          {/* twinkle-server endpoint: the global default for remote training (--mode remote). Task-level server_base_url/server_api_key params take priority over this; when empty it defaults by hub (ms→modelscope.cn/twinkle, hf→modelscope.ai/twinkle). Read on every spawn, takes effect immediately. Enter the gateway root (the /api/v1 prefix is added automatically). */}
+          {/* twinkle-server endpoint: the global default for remote training (--mode remote). Task-level server_base_url/server_api_key params take priority over this; when the deployment sets TRAINBENCH_SERVER_BASE_URL the field starts with that value; when empty it defaults by hub (ms→modelscope.cn/twinkle, hf→modelscope.ai/twinkle). Read on every spawn, takes effect immediately. Enter the gateway root (the /api/v1 prefix is added automatically). */}
           <Row label={t('settings.serverUrl')} hint={t('settings.serverUrlHint')}>
             <Input
               value={settings.serverBaseUrl ?? ''}

@@ -85,7 +85,7 @@ export function TrainNewPage() {
   const { t } = useT();
   const prefill = usePrefill('train');
   /* Launch mode: training is locked to remote in demo mode; the demo machine is shared by many, starting training processes on it is not allowed. */
-  const { mode: launch, settings } = useSettings();
+  const { mode: launch, settings, loaded: settingsLoaded } = useSettings();
   const token = settings.msToken;
   const [model, setModel] = useState('');
   const [modelEditing, setModelEditing] = useState(false);
@@ -379,20 +379,22 @@ export function TrainNewPage() {
     }
   };
 
-  /* Remote server address prefill: demo mode locks training to remote (mode pinned to remote + default address prefilled); logged-in normal mode also prefills (editable, mode not pinned). The token never enters form state; it is injected from the login session on submit so it can't appear in the command preview or anywhere echoable. Depends on launch/token (refills if login state changes mid-way). */
+  /* Remote server address prefill: demo mode locks training to remote (mode pinned to remote + default address prefilled); logged-in normal mode also prefills (editable, mode not pinned). Source: settings.serverBaseUrl, which at boot already carries the deployment default (TRAINBENCH_SERVER_BASE_URL) when the user set none; the public hub gateway is the last resort (ms). Waits for the settings to load: this page's effects run before the provider's load effect, so the setting is still empty on the first pass. The token never enters form state; it is injected from the login session on submit so it can't appear in the command preview or anywhere echoable. Depends on launch/token (refills if login state changes mid-way). */
   useEffect(() => {
+    if (!settingsLoaded) return;
+    const fallback = settings.serverBaseUrl || EXPO_SERVER_URL;
     if (launch === 'expo') {
       setParams((prev) => ({
         ...prev,
         mode: 'remote',
-        server_base_url: prev.server_base_url || EXPO_SERVER_URL,
+        server_base_url: prev.server_base_url || fallback,
       }));
       return;
     }
     if (token) {
-      setParams((prev) => (prev.server_base_url ? prev : { ...prev, server_base_url: EXPO_SERVER_URL }));
+      setParams((prev) => (prev.server_base_url ? prev : { ...prev, server_base_url: fallback }));
     }
-  }, [launch, token]);
+  }, [launch, token, settings.serverBaseUrl, settingsLoaded]);
 
   /* Run location drives GPU allocation: local (default) = pick local GPUs / declare card count; ray = declare count only (actual placement by the ray scheduler; local CUDA_VISIBLE_DEVICES doesn't apply); remote (Twinkle Server) = training runs on the remote server, no local GPUs to assign, whole group hidden. */
   const isRemoteMode = params.mode === 'remote';

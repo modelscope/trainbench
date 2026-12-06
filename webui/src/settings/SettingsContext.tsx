@@ -42,7 +42,7 @@ export interface Settings {
   aiModel: string;
   /** Python interpreter spawned by the task executor. null = server default (SWIFT_PYTHON env var or built-in path); otherwise this wins */
   pythonPath: string | null;
-  /** twinkle-server endpoint (global default for remote training): gateway base URL + api key. Training/research task server_base_url/server_api_key params take precedence, this next; '' = follow the hub default (ms→modelscope.cn/twinkle, hf→modelscope.ai/twinkle, effective immediately on hub switch). Local mode stores it in the local settings file; expo mode keeps it only in browser session memory */
+  /** twinkle-server endpoint (global default for remote training): gateway base URL + api key. Training/research task server_base_url/server_api_key params take precedence, this next; '' = the deployment default (TRAINBENCH_SERVER_BASE_URL, filled into this field at boot so the settings page shows it), else the hub default (ms→modelscope.cn/twinkle, hf→modelscope.ai/twinkle, effective immediately on hub switch). Local mode stores it in the local settings file; expo mode keeps it only in browser session memory */
   serverBaseUrl: string | null;
   serverApiKey: string | null;
   /** Default chat sampling params */
@@ -81,6 +81,12 @@ const EXPO_STORAGE_KEY = 'trainbench-expo-settings';
 /** Legacy localStorage key: for migration only (read once and discarded, machine side becomes the single source of truth) */
 const LEGACY_STORAGE_KEY = 'swift-webui.settings.v1';
 
+/** GET /api/mode payload: launch mode + deployment default twinkle-server endpoint (TRAINBENCH_SERVER_BASE_URL, '' when unset) */
+interface BootInfo {
+  mode: 'normal' | 'expo';
+  serverBaseUrl: string;
+}
+
 /** The server file may hold partial fields (old versions/hand-written): merge layer by layer + dangling bindings fall back */
 function mergeSaved(saved: unknown): Settings {
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return DEFAULTS;
@@ -117,6 +123,13 @@ function mergeSaved(saved: unknown): Settings {
   return { ...DEFAULTS, ...s, locale, theme, hub, colorSchemes, msToken, hfToken, serverBaseUrl, serverApiKey, chatDefaults, systemPrompts, showHeroCases: s.showHeroCases !== false };
 }
 
+/** The deployment default (TRAINBENCH_SERVER_BASE_URL) stands in for an unset serverBaseUrl: the settings
+    page shows it as the field's value and every reader of the setting sees it, so the env var merges into
+    the existing setting chain. A value the user set always wins. */
+function withServerBaseDefault(next: Settings, deploymentDefault: string): Settings {
+  return next.serverBaseUrl || !deploymentDefault ? next : { ...next, serverBaseUrl: deploymentDefault };
+}
+
 interface SettingsCtx {
   settings: Settings;
   /** Change one field; for nested updates a function receives the latest sub-object to avoid consecutive operations overwriting each other */
@@ -140,23 +153,33 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<Settings>(DEFAULTS);
   const [loaded, setLoaded] = useState(false);
   const [tipsDismissed, setTipsDismissed] = useState(false);
-  /* null = mode not yet probed (booting); the app shell isn't rendered then */
-  const [mode, setMode] = useState<'normal' | 'expo' | null>(null);
+  /* Boot probe (GET /api/mode): launch mode + deployment default endpoint, in one state because they arrive in one
+     response and the settings load below needs both. null = not probed yet; the app shell isn't rendered then */
+  const [boot, setBoot] = useState<BootInfo | null>(null);
+  const mode = boot?.mode ?? null;
 
-  /* boot: fetch launch mode (the sole relay of server TRAINBENCH_MODE). Failure means normal—mode distinction is meaningless when the server doesn't respond */
+  /* boot: fetch launch mode (the sole relay of server TRAINBENCH_MODE) and the deployment's default
+     twinkle-server endpoint (TRAINBENCH_SERVER_BASE_URL, '' when unset). Failure means normal—mode
+     distinction is meaningless when the server doesn't respond */
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      let m: 'normal' | 'expo' = 'normal';
+      let next: BootInfo = { mode: 'normal', serverBaseUrl: '' };
       try {
         const res = await fetch('/api/mode');
-        if (res.ok && (await res.json()).mode === 'expo') m = 'expo';
+        if (res.ok) {
+          const body = await res.json();
+          next = {
+            mode: body.mode === 'expo' ? 'expo' : 'normal',
+            serverBaseUrl: typeof body.serverBaseUrl === 'string' ? body.serverBaseUrl : '',
+          };
+        }
       } catch {
         /* Unreadable: fall back to normal */
       }
       /* Relay the mode to the api layer: flows persistence branches on it (expo keeps experiments in this browser's localStorage instead of the machine-side file) */
-      setFlowsExpoMode(m === 'expo');
-      if (!cancelled) setMode(m);
+      setFlowsExpoMode(next.mode === 'expo');
+      if (!cancelled) setBoot(next);
     })();
     return () => {
       cancelled = true;
@@ -165,9 +188,10 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
 
   /* Fetch on mount. Skipped in expo mode—the server only returns an empty object (defaults), which would drag machine leftovers into the session; go straight to loaded with defaults, all changes in memory. Migration: when the server has no file yet (empty object) but old localStorage has values, merge them in—the subsequent debounced POST persists them machine-side and localStorage retires */
   useEffect(() => {
+    if (!boot) return;
     /* Don't fetch before mode is probed—reading the machine-side file as normal under expo would bring shared config into the session */
-    if (!mode) return;
-    if (mode === 'expo') {
+    const deploymentDefault = boot.serverBaseUrl;
+    if (boot.mode === 'expo') {
       /* The tab's sessionStorage: a refresh keeps the visitor's settings, closing the tab drops them */
       let next = DEFAULTS;
       try {
@@ -176,7 +200,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       } catch {
         /* Corrupt/unusable session copy: use the defaults */
       }
-      setSettings(next);
+      setSettings(withServerBaseDefault(next, deploymentDefault));
       setLoaded(true);
       return;
     }
@@ -195,17 +219,18 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
             /* Corrupt/unusable legacy data: use the defaults */
           }
         }
-        setSettings(next);
+        setSettings(withServerBaseDefault(next, deploymentDefault));
         setLoaded(true);
       })
       .catch(() => {
         /* Server unreachable: run with defaults first; this session's changes are POSTed after recovery */
+        setSettings(withServerBaseDefault(DEFAULTS, deploymentDefault));
         setLoaded(true);
       });
     return () => {
       cancelled = true;
     };
-  }, [mode]);
+  }, [boot]);
 
   /* Expo write-back: the tab's sessionStorage only, never the machine-side file */
   useEffect(() => {
@@ -247,7 +272,11 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
-  const reset = useCallback(() => setSettings({ ...DEFAULTS, colorSchemes: defaultColorSchemes() }), []);
+  /* Restore defaults (including the prompt library back to presets); the deployment default endpoint is a default too, so it comes back with them */
+  const reset = useCallback(
+    () => setSettings(withServerBaseDefault({ ...DEFAULTS, colorSchemes: defaultColorSchemes() }, boot?.serverBaseUrl ?? '')),
+    [boot],
+  );
   const dismissTips = useCallback(() => setTipsDismissed(true), []);
 
   /* Expo keeps credentials in the tab: clearing is a plain state change. Normal mode: the server keeps a stored credential behind an empty or masked field, so the clear travels as an explicit `false` in its own request; the later debounced save of the whole settings then finds nothing stored and stays consistent */

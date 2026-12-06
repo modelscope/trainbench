@@ -104,7 +104,7 @@ function trainbenchSettingsFile(): string {
 /** Only pythonPath needs a server-side default; other field defaults are filled in by the frontend Settings. */
 interface TrainbenchSettingsFile {
   pythonPath?: string | null;
-  /* twinkle-server endpoint preference (global default for remote training, sibling of pythonPath). Task-level server_base_url/server_api_key params take priority. The token lives in the local settings file, the same storage as the ModelScope token; not specific to expo mode. */
+  /* twinkle-server endpoint preference (global default for remote training, sibling of pythonPath). Task-level server_base_url/server_api_key params take priority; when empty, TRAINBENCH_SERVER_BASE_URL applies, then the hub default. The token lives in the local settings file, the same storage as the ModelScope token; not specific to expo mode. */
   serverBaseUrl?: string | null;
   serverApiKey?: string | null;
   /** Hub source preference for model/dataset downloads and the skill catalog: modelscope by default, 'hf' for HuggingFace. */
@@ -1846,13 +1846,21 @@ const TRAIN_OWNED_KEYS = new Set([
 /* remote (twinkle-server) endpoint resolution and server API forwarding */
 /* ------------------------------------------------------------------ */
 
-/** Global endpoint preference: lives with pythonPath in ~/.trainbench/trainbench-settings.json, read at spawn time */
+/** Deployment default twinkle-server endpoint: TRAINBENCH_SERVER_BASE_URL as of server startup, '' when unset. Sits between the
+ * user's serverBaseUrl setting and the hub default wherever the endpoint is resolved, and GET /api/mode relays it to the frontend,
+ * which shows it as the settings field's initial value. */
+function serverBaseEnv(): string {
+  return String(process.env.TRAINBENCH_SERVER_BASE_URL ?? '').trim().replace(/\/+$/, '');
+}
+
+/** Global endpoint preference: lives with pythonPath in ~/.trainbench/trainbench-settings.json, read at spawn time. An empty
+ * serverBaseUrl falls through to the deployment default; the hub default is applied one level up (effectiveRemoteEndpoint). */
 function remoteEndpointPref(): { baseUrl: string; apiKey: string } {
   const saved = loadTrainbenchSettings();
   /* The MS PAT doubles as the twinkle-server credential: an explicit server key wins,
      otherwise the MS token (settings file or MS_TOKEN env) permeates into remote training. */
   const apiKey = String(saved.serverApiKey ?? '').trim() || String(saved.msToken ?? '').trim();
-  return { baseUrl: String(saved.serverBaseUrl ?? '').trim(), apiKey };
+  return { baseUrl: String(saved.serverBaseUrl ?? '').trim() || serverBaseEnv(), apiKey };
 }
 
 /* Default twinkle-server endpoint: follows the hub (ms = China site, hf = international site), read through the same priority chain as hubMode so switching hub changes the endpoint without restart. A value explicitly set in settings takes priority; this is only the fallback. */
@@ -5335,10 +5343,11 @@ function swiftApiPlugin(): Plugin {
         }
       });
 
-      /* Launch mode: GET /api/mode -> { mode }. The frontend reads it once at boot to decide the demo form. Note the mount path is a string prefix of /api/models ('mode' + 'ls'), so it must be registered after /api/models - all branches there terminate the response, so the ordering here does not intercept. */
+      /* Launch mode: GET /api/mode -> { mode, serverBaseUrl }. The frontend reads it once at boot to decide the demo form and
+         to prefill the settings page's twinkle-server address with the deployment default (TRAINBENCH_SERVER_BASE_URL, '' when unset). Note the mount path is a string prefix of /api/models ('mode' + 'ls'), so it must be registered after /api/models - all branches there terminate the response, so the ordering here does not intercept. */
       server.middlewares.use('/api/mode', (_req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ mode: launchMode() }));
+        res.end(JSON.stringify({ mode: launchMode(), serverBaseUrl: serverBaseEnv() }));
       });
 
       /* Hub source and lock state: GET /api/hub -> { hub, locked }. locked = TRAINBENCH_HUB was set at startup - integrated deployments pin the hub in the environment, and the settings page disables the toggle accordingly (changes would be overridden by env; better to state it than let the user edit in vain). */
@@ -5351,7 +5360,7 @@ function swiftApiPlugin(): Plugin {
          visitor's x-swift-api-key header (expo keeps tokens in the browser), else the machine-side key
          (normal mode). Endpoint: the caller's server_base_url (query `base`, honored only together
          with a header token - the machine-side key must never be forwarded to a caller-chosen URL) >
-         settings serverBaseUrl > hub default (ms/hf), the same chain as remote training.
+         settings serverBaseUrl > deployment default (TRAINBENCH_SERVER_BASE_URL) > hub default (ms/hf), the same chain as remote training.
          400 without a credential, 502 on an upstream error. */
       const remoteListing = (
         load: (endpoint: { baseUrl: string; apiKey: string }) => Promise<Record<string, unknown>>,

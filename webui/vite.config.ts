@@ -3871,7 +3871,7 @@ function listChallengerTemplates(): Array<{ name: string; desc: string; usage: s
   for (const f of files) {
     try {
       const src = readFileSync(join(challengerDir(), f), 'utf-8');
-      const doc = src.match(/^"""([\s\S]*?)"""/)?.[1] ?? '';
+      const doc = src.match(/^"""([\s\S]*?)"""/m)?.[1] ?? '';
       const field = (k: string): string => doc.match(new RegExp(`^${k}:\\s*(.+)$`, 'm'))?.[1]?.trim() ?? '';
       out.push({ name: f.replace(/\.py$/, ''), desc: field('desc') || field('name'), usage: field('usage'), guards: field('guards') });
     } catch {

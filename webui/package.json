@@ -1,6 +1,6 @@
 {
   "name": "@modelscope/trainbench",
-  "version": "0.1.0",
+  "version": "0.0.1.dev",
   "type": "module",
   "description": "TrainBench for ms-swift: training / inference / deploy workbench with bundled model skills",
   "bin": {

@@ -21,12 +21,12 @@ export async function normalizeImage(file: File, t: (key: MessageKey) => string)
 }
 
 /**
- * 解码为可画进 canvas 的位图。位图格式走 createImageBitmap；SVG 是矢量，
- * createImageBitmap 直接抛 InvalidStateError（来源图无法解码）——改用 Image
- * 元素解码（对 SVG 宽容得多）后按同一栅格化链处理，发给多模态模型的是
- * 标准 JPEG 而不是下游普遍不认的 SVG dataURL。只有 viewBox 没有显式
- * width/height 的 SVG 解不出尺寸（naturalWidth 为 0），回退 1024 见方，
- * viewBox 内容按视口适配不变形。
+ * Decode an attachment into a bitmap a canvas can draw. Bitmap formats go through createImageBitmap; SVG is
+ * vector and createImageBitmap rejects it outright (InvalidStateError, "source image cannot be decoded") --
+ * an Image element decodes it instead (far more lenient toward SVG) and re-enters the same rasterization
+ * chain, so what reaches the multimodal model is a standard JPEG rather than an SVG dataURL that downstreams
+ * generally do not accept. An SVG with only a viewBox and no explicit width/height yields no size
+ * (naturalWidth is 0) and falls back to a 1024 square, viewBox content scaled into the viewport undistorted.
  */
 async function decodeBitmap(file: File, t: (key: MessageKey) => string): Promise<ImageBitmap | HTMLImageElement | HTMLCanvasElement> {
   if (file.type !== 'image/svg+xml') return createImageBitmap(file);

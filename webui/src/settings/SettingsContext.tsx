@@ -58,7 +58,7 @@ export interface Settings {
   hub: HubMode;
 }
 
-/** 出厂默认：偏好页「对话参数」分组的恢复默认键以此为准（单一来源） */
+/** Factory defaults: the preferences page "chat params" group's reset button is driven from this single source */
 export const DEFAULTS: Settings = {
   tipsEnabled: true,
   showHeroCases: true,

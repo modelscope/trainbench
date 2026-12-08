@@ -108,8 +108,9 @@ export function PluginsListPage() {
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <span className="inline-flex cursor-not-allowed">
-                        {/* pointer-events-none：disabled 按钮不派发鼠标事件会让外层
-                            tooltip 失去触发源，把 hit-test 让给外层 span 才弹得出提示 */}
+                        {/* pointer-events-none: disabled buttons do not dispatch mouse events, so the outer
+                            tooltip loses its hit-test source; hand the hit test to the outer span for the hint
+                            to pop */}
                         <Button variant="ghost" size="icon" className="size-8 pointer-events-none" disabled>
                           <Pencil size={14} />
                         </Button>

@@ -935,9 +935,9 @@ export function WorkflowEditorPage() {
       } catch (error) {
         if (pollGeneration.current !== generation) return;
         setRunState('idle');
-        /* 提交失败不会进入轮询，日志面板会冻结在占位行——把错误写进面板，
-         * 让它在「运行日志」上直接可见，不只活在一闪而过的 toast 里 */
-        setLogLines((lines) => [...lines, `[TrainBench] 提交失败：${String(error)}`]);
+        /* A failed submit never enters polling and the log panel would freeze on the placeholder rows --
+         * write the error into the panel so it is directly visible on the run log, not just in a vanishing toast */
+        setLogLines((lines) => [...lines, `[TrainBench] Submit failed: ${String(error)}`]);
         toast.error(String(error));
       } finally {
         if (pollGeneration.current === generation) {

@@ -17,12 +17,13 @@ function toTaskItem(task: EvalTaskInfo, t: (key: MessageKey, vars?: Record<strin
     id: task.id,
     type: 'eval',
     label: task.name ?? `${task.modelId} · ${task.items.map((it) => (it.limit ? `${it.dataset}(${it.limit})` : it.dataset)).join(' + ')}`,
-    /* 段级翻译豁免判定：研究自动命名（nameBy!=='user'）的会话短名段参与显示层
-     * 翻译；用户显式改名与「模型 · 数据集摘要」技术拼接一律原文 */
+    /* Segment-level exemption: auto-named (nameBy!=='user') session short-name segments join display
+     * translation; manual renames and the 'model · dataset summary' technical concatenation stay verbatim */
     nameTr: task.name ? task.nameBy !== 'user' : false,
     name: task.name,
-    /* 被测模型显示值：研究评测（本地直评）显示「底座 · 断点」，手动评测显示部署实例名
-     * （modelId=served-name）——内部路由键 research:* 不对用户露出 */
+    /* Model-under-test display value: research evals (local direct eval) show 'base · checkpoint', manual evals
+     * show the deployment instance name (modelId=served-name) -- the internal research:* routing key never
+     * reaches the user */
     model: evalUnderTestLabel(task),
     status,
     createdAt: task.startedAt,
@@ -37,8 +38,9 @@ export function EvalListPage() {
   /* Page AI assistant: task management tools (list/stop/delete/rename), opened from the header Bot button */
   const [assistantOpen, setAssistantOpen] = useState(false);
   const { settings } = useSettings();
-  /* 会话短名段级送翻（同研究会话短名惯例）：只把短名送翻译服务，Auto Research
-   * 前缀（中立专有名词）与数据集技术名不进翻译通道；豁免条目整串原文 */
+  /* Segment-level send (same as the research session short-name convention): only the short name goes to the
+   * translation service; the Auto Research prefix (a neutral proper noun) and dataset technical names never
+   * enter the translation channel, and exempt entries stay verbatim */
   const trCtx = useTrCtx();
   const nameTr = useTrMap(
     tasks.flatMap((x) => (x.nameTr !== false ? splitEvalName(x.label)?.[0] ?? [] : [])),

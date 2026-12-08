@@ -52,7 +52,7 @@ export interface EvalTaskInfo {
   modelId: string;
   /** User-edited display name; when unset the list joins "model - dataset summary" */
   name?: string;
-  /** 名字来源标记：研究自动命名 'ai'（会话短名段参与显示层翻译），用户改名 'user'（整串豁免） */
+  /** Name origin: 'ai' for auto research naming (the session short-name segment joins display translation), 'user' for manual renames (the whole string is exempt) */
   nameBy?: 'ai' | 'user';
   model: string;
   baseUrl: string;

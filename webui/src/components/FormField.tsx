@@ -201,9 +201,9 @@ export function SegmentedControl({
         if (v) onChange?.(v);
       }}
     >
-      {/* flex-auto（basis=内容宽）而不是 flex-1（basis=0）：等宽拉满的视觉
-          不变，但内容总宽超过容器时项会折行（容器已 flex-wrap）而不是
-          均分出放不下文本的小格子、把字戳出段边界 */}
+      {/* flex-auto (basis=content width) rather than flex-1 (basis=0): the filled-to-equal-width look is
+          unchanged, but when the combined content width exceeds the container the items wrap (the container
+          is already flex-wrap) instead of splitting into narrow cells that poke the glyphs past the edge */}
       {options.map((o) => (
         <ToggleGroupItem
           key={o.value}

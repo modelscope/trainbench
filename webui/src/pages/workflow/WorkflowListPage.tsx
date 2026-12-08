@@ -43,11 +43,11 @@ export function WorkflowListPage() {
   const [creating, setCreating] = useState(false);
 
   /*
-   * 一次性拉取会让 session 状态停在打开页面的那一刻：编排的暂停/释放都不在
-   * 本页操作，停留期间会话状态怎么变这里都不跟——回来看到的还是旧按钮
-   * （灰的点不了、该消失的没消失）。会话状态是内存态且随时在变，低频轮询
-   * 让列表自动跟随；错误只在首次加载时弹（轮询期失败静默，下个周期自愈），
-   * 免得网络抖动时 toast 刷屏。
+   * A one-shot fetch leaves the session state frozen at page-open time: pausing/releasing happen elsewhere and
+   * nothing on this page follows changes while you stay -- you come back to stale buttons (grey ones that
+   * cannot click, entries that should have vanished). Session state is in-memory and always moving;
+   * low-frequency polling keeps the list current. Errors toast only on the first load (poll failures stay
+   * silent and self-heal on the next cycle), so jitter never spams toasts.
    */
   const everLoadedRef = useRef(false);
   useEffect(() => {
@@ -163,7 +163,7 @@ export function WorkflowListPage() {
     try {
       await releaseWorkflowSession(flow.session.id);
       toast.success(t('wf.releasedToast'));
-      reload(); /* 立即拉一帧：按钮变灰（releasing）给「已在释放」的反馈 */
+      reload(); /* Pull one frame right away: the button greys (releasing) as the "already releasing" feedback */
       const pollRelease = (left: number) => {
         listFlows()
           .then((rows) => {
@@ -268,9 +268,9 @@ export function WorkflowListPage() {
                     </AlertDialogContent>
                   </AlertDialog>
                 </div>
-                {/* flex-wrap：三列网格下卡片内容区只有约 250px，英文 "Open" +
-                    "Release resources" 两个按钮（基类 shrink-0 + nowrap）放不下
-                    时整行戳出卡片右缘——放不下折行而不是溢出 */}
+                {/* flex-wrap: in the three-column grid the card content area is only ~250px wide, and the
+                    English "Open" + "Release resources" buttons (base shrink-0 + nowrap) poke the whole row
+                    past the card edge when they do not fit -- wrap when out of room instead of overflowing */}
                 <div className="flex flex-wrap items-center gap-2">
                   <Button asChild variant="outline" size="sm" className="w-fit">
                     <Link to={`/workflow/${flow.id}/edit`}>
@@ -279,18 +279,18 @@ export function WorkflowListPage() {
                   </Button>
                   {flow.session && (
                     <Hint title={t(inFlight(flow.session.state) ? 'wf.flowReleaseBusy' : 'wf.flowOccupied')}>
-                      {/* 置灰语义是「运行中暂不能释放（先停止本次运行）」，不是没资源：
-                          服务端只对活着的常驻会话附加 session，按钮出现即有资源被占。
-                          disabled 按钮不派发鼠标事件，radix 提示挂它身上弹不出来——
-                          置灰时给按钮 pointer-events-none，把 hit-test 目标让给外层
-                          span，灰态 hover 也能看到解释；可点态绝不加（否则点不了）。 */}
+                      {/* Grey means "running, cannot release yet (stop this run first)", not "no resources":
+                          the server attaches a session only to live resident sessions, so a button present means
+                          resources are held. Disabled buttons do not dispatch mouse events, so a radix tooltip on
+                          them never pops -- while greyed, give the button pointer-events-none to hand the hit-test
+                          target to the outer span so hover explains; never on the clickable state (clicks die). */}
                       <span
                         className={
                           'inline-flex' + (inFlight(flow.session.state) ? ' cursor-not-allowed' : '')
                         }
                         onClick={
-                          /* 置灰时点击不弹提示等于「点了没反应」：pointer-events-none
-                             让 click 落到本 span，顺手给一句解释性反馈 */
+                          /* While greyed, a click without a toast reads as "nothing happened":
+                             pointer-events-none lands the click on this span, so give one explanatory feedback */
                           inFlight(flow.session.state)
                             ? () => toast.info(t('wf.flowReleaseBusy'))
                             : undefined

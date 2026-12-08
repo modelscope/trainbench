@@ -21,9 +21,10 @@ export function useTrCtx(): PanelTrCtx | null {
           msToken ? listMsModels({ apiKey: msToken }).catch(() => null) : Promise.resolve(null),
         ]);
         setMsModelIds(new Set((ms?.models ?? []).map((m) => m.model)));
-        /* 回落序登记模型优先：MS 榜单 default 只是热度推荐，榜首在推理网关
-         * 可能没有 provider（实测 Kimi-K3.1-Pro 报 no provider supported）——
-         * 落到它会让整个翻译面静默失效（批量请求全 4xx，调用方原文回落） */
+        /* Registered models come first in the fallback order: the MS list default is only a popularity pick, and
+         * the top entry may have no provider at the inference gateway (Kimi-K3.1-Pro reported "no provider
+         * supported" in practice) -- falling onto it silently kills the whole translation surface (every batched
+         * request 4xx, callers fall back to the raw text) */
         setTrModel(settings.aiModel || configs[0]?.id || ms?.default || '');
       } catch {
         /* Model list unreachable: no translation context, show raw text */

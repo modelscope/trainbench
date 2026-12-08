@@ -20,7 +20,7 @@ function toTaskItem(task: EvalTaskInfo, t: (key: MessageKey, vars?: Record<strin
     id: task.id,
     type: 'eval',
     label: task.name ?? `${task.modelId} · ${t('ev.itemCount', { n: task.items.length })}`,
-    /* 段级翻译豁免判定（同列表页）：研究自动命名的会话短名段参与翻译 */
+    /* Segment-level exemption (same as the list page): auto-named session short-name segments join translation */
     nameTr: task.name ? task.nameBy !== 'user' : false,
     name: task.name,
     status,
@@ -90,7 +90,7 @@ export function EvalDetailPage({ tab }: { tab: 'result' | 'log' }) {
 
   const info = infos.find((x) => x.id === id);
   const task = info ? toTaskItem(info, t) : undefined;
-  /* 会话短名段级送翻（同列表页）：前缀与数据集技术名不进翻译通道 */
+  /* Segment-level send (same as the list page): the prefix and dataset technical names never enter the channel */
   const trCtx = useTrCtx();
   const seg = task && task.nameTr !== false ? splitEvalName(task.label) : null;
   const nameTr = useTrMap(seg ? [seg[0]] : [], trCtx);

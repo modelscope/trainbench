@@ -11,6 +11,8 @@ export interface SearchOption {
   value: string;
   label?: string;
   hint?: string;
+  group?: 'local' | 'hub';
+  badge?: string;
 }
 
 function matches(option: SearchOption, q: string): boolean {
@@ -227,7 +229,7 @@ export function TagInput({
   }, [open]);
 
   return (
-    <div ref={rootRef} className="border-border focus-within:border-ring/40 min-h-8 rounded-md border p-1">
+    <div ref={rootRef} className="border-border focus-within:border-ring/40 focus-within:ring-2 focus-within:ring-ring/40 min-h-8 rounded-md border p-1">
       {values.length > 0 && (
         <div className="mb-1 flex flex-wrap gap-1">
           {values.map((v) => (
@@ -255,7 +257,7 @@ export function TagInput({
         <input
           value={draft}
           placeholder={values.length ? t(allowCustom ? 'select.continue' : 'select.pick') : placeholder}
-          className="text-foreground placeholder:text-muted-foreground h-7 w-full bg-transparent px-1 text-[13px] outline-none"
+          className="text-foreground placeholder:text-muted-foreground h-7 w-full bg-transparent px-1 text-sm outline-none"
           onFocus={() => {
             setRect(rowRef.current?.getBoundingClientRect() ?? null);
             setOpen(true);

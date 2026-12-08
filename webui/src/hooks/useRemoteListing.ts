@@ -23,6 +23,8 @@ function useRemoteListing<T>(
       return;
     }
     let alive = true;
+    // 换端点或凭据后不能继续显示上一服务的候选；同端点定时刷新仍保留旧结果。
+    setItems(undefined);
     const run = () =>
       load({ token, base })
         .then((got) => {

@@ -237,7 +237,8 @@ export function TaskListPage({
               </Button>
             )}
             {options.createText && (
-              <Button onClick={() => navigate(`${module.path}/new`)}>
+              /* Modules whose root IS the create form go straight there; only modules with a separate create route (scripts) keep /new */
+              <Button onClick={() => navigate(module.hasNew ? module.path : `${module.path}/new`)}>
                 <Plus />
                 {options.createText}
               </Button>
@@ -503,10 +504,10 @@ export function TaskListPage({
                       </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
-                      {/* New from this template: go to the new page with the source id; the new page of hasNew modules parses ?from= to prefill. Hidden for modules without a new page (research is not shown). */}
+                      {/* New from this template: the module root is the create form for hasNew modules and parses ?from= to prefill. Hidden for modules without a create form (research is not shown). */}
                       {module.hasNew && (
                       <DropdownMenuItem
-                        onClick={() => navigate(`${module.path}/new?from=${encodeURIComponent(t.id)}`)}
+                        onClick={() => navigate(`${module.path}?from=${encodeURIComponent(t.id)}`)}
                       >
                         {tr('task.useAsTemplate')}
                       </DropdownMenuItem>

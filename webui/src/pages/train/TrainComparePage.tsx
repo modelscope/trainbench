@@ -271,7 +271,7 @@ export function TrainComparePage() {
           title={tr('tcmp.title')}
           desc={tr('tcmp.descEmpty')}
           back={
-            <Button variant="ghost" size="sm" className="gap-1.5" onClick={() => navigate('/train')}>
+            <Button variant="ghost" size="sm" className="gap-1.5" onClick={() => navigate('/train/history')}>
               <ArrowLeft size={14} /> {tr('shell.backToList', { module: tr('nav.train') })}
             </Button>
           }
@@ -295,7 +295,7 @@ export function TrainComparePage() {
         title={tr('tcmp.title')}
         desc={tr('tcmp.desc')}
         back={
-          <Button variant="ghost" size="sm" className="gap-1.5" onClick={() => navigate('/train')}>
+          <Button variant="ghost" size="sm" className="gap-1.5" onClick={() => navigate('/train/history')}>
             <ArrowLeft size={14} /> {tr('shell.backToList', { module: tr('nav.train') })}
           </Button>
         }

@@ -4,7 +4,7 @@ import type { ReactNode } from 'react';
 import type { ModuleMeta } from '@/theme/modules';
 import { Column } from './Column';
 
-/** Page header. The action area is not a toolbar but floats to the top-right of the content area - the key to the 'non-linear' look: the primary action owns a corner instead of sharing the title baseline. Font sizes are one notch smaller (24/19): this skin builds hierarchy with thin borders and tight spacing, so a large title would fall apart above dense lists and curves. */
+/** 标题与主操作共享完整页头，滚动时操作不会覆盖内容。 */
 export function PageHeader({
   module: _module,
   title,
@@ -13,7 +13,6 @@ export function PageHeader({
   back,
   titleExtra,
   wide,
-  size = 'lg',
 }: {
   /** Not used yet; kept for per-module header colors later. Pages without a module (settings) may omit it */
   module?: ModuleMeta;
@@ -29,30 +28,20 @@ export function PageHeader({
   size?: 'lg' | 'md';
 }) {
   return (
-    <>
-      {extra && (
-        /* sticky + pointer-events-none: pinned to the window's top-right corner, out of the title's layout flow, while letting mouse events through to the content below - only the buttons are clickable */
-        <div className="pointer-events-none sticky top-0 z-3 flex justify-end gap-2 px-5 pt-3.5">
-          <div className="pointer-events-auto flex items-center gap-2">{extra}</div>
-        </div>
-      )}
-
-      <Column wide={wide} className={extra ? 'pt-4 pb-5' : 'pt-9 pb-5'}>
+    <header className="relative z-10 shrink-0 border-b border-border/60 bg-background">
+      <Column wide={wide} className="py-6">
         {back}
-        <div className="flex flex-wrap items-center gap-3">
-          <h1
-            className={
-              size === 'lg'
-                ? 'text-foreground min-w-0 text-2xl leading-8 font-semibold tracking-[-0.02em]'
-                : 'text-foreground min-w-0 text-[19px] leading-7 font-semibold tracking-[-0.01em]'
-            }
-          >
-            {title}
-          </h1>
-          {titleExtra}
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-3">
+              <h1 className="text-2xl font-semibold leading-8 tracking-tight text-foreground">{title}</h1>
+              {titleExtra}
+            </div>
+            {desc && <div className="mt-2 max-w-[70ch] text-sm leading-6 text-muted-foreground">{desc}</div>}
+          </div>
+          {extra && <div className="ms-auto flex shrink-0 flex-wrap items-center gap-2">{extra}</div>}
         </div>
-        {desc && <div className="text-muted-foreground mt-1.5 text-[13.5px] leading-5">{desc}</div>}
       </Column>
-    </>
+    </header>
   );
 }

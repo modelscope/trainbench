@@ -3,13 +3,12 @@
 import { useLayoutEffect, useState } from 'react';
 import { Outlet } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
-import { Titlebar } from './Titlebar';
 import { TipsBar } from './TipsBar';
 import { CONTENT_H_VAR, contentHeightValue } from './metrics';
 import { useSettings } from '@/settings/SettingsContext';
 import { DECORATIVE_TOKENS, resolvePalette, type Palette } from '@/theme/palettes';
 
-/** App shell: titlebar, sidebar, content area and bottom tips bar share the current mode's accent palette. The workflow dark canvas stays independent of the shell palette. */
+/** App shell: sidebar, content area and bottom tips bar share the current mode's accent palette. There is no window titlebar: the sidebar toggle, theme and docs live in the sidebar so the content starts at the top edge. The workflow dark canvas stays independent of the shell palette. */
 export function AppLayout() {
   const [collapsed, setCollapsed] = useState(false);
   const { settings, tipsDismissed } = useSettings();
@@ -61,9 +60,8 @@ export function AppLayout() {
         } as React.CSSProperties
       }
     >
-      <Titlebar collapsed={collapsed} onToggleSidebar={() => setCollapsed((v) => !v)} />
       <div className="flex min-h-0 flex-1">
-        <Sidebar collapsed={collapsed} />
+        <Sidebar collapsed={collapsed} onToggle={() => setCollapsed((v) => !v)} />
         <main className="min-w-0 flex-1 overflow-auto bg-background">
           <Outlet />
         </main>

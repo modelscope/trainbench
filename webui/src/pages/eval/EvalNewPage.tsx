@@ -239,10 +239,10 @@ export function EvalNewPage() {
       pushRecent({
         id: `eval:${id}`,
         label: t('ev.taskLabel', { name: modelId }),
-        path: `/eval/${id}/overview`,
+        path: `/eval/${id}/result`,
       });
       toast.success(t('ev.started'));
-      navigate('/eval');
+      navigate('/eval/history');
     } catch (e) {
       toast.error(String(e));
     } finally {
@@ -282,6 +282,7 @@ export function EvalNewPage() {
   return (
     <ConfigFormShell
       module={MODULES.eval}
+      hideBack
       title={t('ev.newEval')}
       desc={t('ev.desc')}
       preview={preview}

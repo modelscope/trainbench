@@ -3,17 +3,23 @@
 import type { ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
+  BookOpen,
   Check,
   FlaskConical,
   Globe,
   KeyRound,
+  Monitor,
+  Moon,
   Network,
   Package,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Plug,
   Rocket,
   Settings,
   SquareTerminal,
+  Sun,
   Workflow,
   Zap,
 } from 'lucide-react';
@@ -53,7 +59,7 @@ const MENU_ITEM_CLS =
 /** Group label used to break up long lists instead of one long evenly spaced menu */
 function SectionLabel({ children }: { children: ReactNode }) {
   return (
-    <div className="text-sidebar-foreground/40 mt-[18px] mb-1.5 px-[11px] text-xs select-none">
+    <div className="text-sidebar-foreground/70 mt-6 mb-2 px-3 text-xs font-medium select-none">
       {children}
     </div>
   );
@@ -62,7 +68,7 @@ function SectionLabel({ children }: { children: ReactNode }) {
 /* Module-level helpers cannot use hooks: t is passed in from the caller (only the subset of the signature used) */
 type TFn = (key: MessageKey) => string;
 
-/** ModelScope token status row at the bottom: icon + "MS Token · configured/not configured"; click to open settings (the PAT is the credential for the research chat's default model and the Tinker service). Collapsed: icon only, with the full name in a hover tooltip. */
+/** ModelScope token status row at the bottom: icon + "MS Token · configured/not configured"; click to open settings (the PAT is the credential for the research chat's default model and the Twinkle service). Collapsed: icon only, with the full name in a hover tooltip. */
 function tokenRow(
   collapsed: boolean,
   configured: boolean,
@@ -106,7 +112,7 @@ function tokenRow(
 }
 
 /** Left navigation. Information design follows Codex: small font, compact line height, thin icons; the selected state is just a low-contrast background — no brand color in navigation, the content area does the emphasis. Action buttons go "non-linear": edge-hugging frameless ghost buttons rather than side-by-side button groups. */
-export function Sidebar({ collapsed }: { collapsed: boolean }) {
+export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => void }) {
   /* Take search too: recent item paths carry params like ?conv=, comparing pathname alone would never match */
   const { pathname, search } = useLocation();
   const navigate = useNavigate();
@@ -116,16 +122,21 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
   const recent = useRecent();
 
   /* Token status (PAT lives in global settings; clicking the row opens settings) */
-  const { settings } = useSettings();
+  const { settings, update } = useSettings();
+
+  /* The window titlebar is gone: its shell-level actions (collapse, theme cycle, docs) live in the sidebar footer. Theme cycles light → dark → system, the icon shows the current state. */
+  const nextTheme = settings.theme === 'light' ? 'dark' : settings.theme === 'dark' ? 'system' : 'light';
+  const ThemeIcon = settings.theme === 'light' ? Sun : settings.theme === 'dark' ? Moon : Monitor;
+  const docsUrl = `https://modelscope.github.io/ms-swift-space/${locale}/docs/latest/get-started/quick-start/`;
 
   /* Shared shape of nav rows. Selected/unselected differ only by a background layer and font weight */
   const row = (active: boolean, extra?: string) =>
     cn(
-      'flex h-8 items-center gap-2.5 text-[13px] no-underline transition-colors',
+      'flex h-10 items-center gap-3 rounded-lg text-sm no-underline transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring',
       collapsed ? 'justify-center px-0' : 'justify-start px-[11px]',
       active
-        ? 'bg-sidebar-accent text-sidebar-foreground font-medium'
-        : 'text-sidebar-foreground/60 hover:bg-sidebar-accent/60 hover:text-sidebar-foreground',
+        ? 'bg-sidebar-accent text-sidebar-primary font-semibold'
+        : 'text-sidebar-foreground/80 hover:bg-sidebar-accent/60 hover:text-sidebar-foreground',
       extra,
     );
 
@@ -134,7 +145,7 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
     /* The selected state is decided by real prefix match, not moduleOf: standalone routes like /settings fall back to chat there, so the new-chat row would light up on the settings page (same rule in Titlebar) */
     const active = pathname === m.path || pathname.startsWith(`${m.path}/`);
     const link = (
-      <Link to={m.path} data-tour={m.key} className={row(active)}>
+      <Link to={m.path} data-tour={m.key} aria-current={active ? 'page' : undefined} aria-label={t(m.navLabel ?? m.label)} className={row(active)}>
         <span className="inline-flex text-current opacity-90">{ICONS[m.key]}</span>
         {!collapsed && t(m.navLabel ?? m.label)}
       </Link>
@@ -185,7 +196,7 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
                 <button
                   type="button"
                   title={t('lang.switch')}
-                  className="text-sidebar-foreground/70 hover:text-sidebar-foreground hover:bg-sidebar-accent/60 inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 outline-none"
+                  className="text-sidebar-foreground/70 hover:text-sidebar-foreground hover:bg-sidebar-accent/60 inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
                 >
                   <Globe size={13} />
                   <span className="text-[11px] font-medium">{LOCALES.find((l) => l.value === locale)?.short}</span>
@@ -200,6 +211,13 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
                 ))}
               </DropdownMenuContent>
             </DropdownMenu>
+
+            <ChromeIconButton
+              icon={<PanelLeftClose size={14} />}
+              label={t('titlebar.collapseSidebar')}
+              onClick={onToggle}
+              className="ms-auto"
+            />
           </>
         )}
       </div>
@@ -209,9 +227,11 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
         {features.modules.includes('chat') && (
           <div className="mb-1">{renderModule(MODULES.chat)}</div>
         )}
-        {NAV_GROUPS.flat()
-          .filter((k) => features.modules.includes(k))
-          .map((k) => renderModule(MODULES[k]))}
+        {NAV_GROUPS.map((group) => (
+          <div key={group[0]} className={collapsed ? 'mt-4' : undefined}>
+            {group.filter((k) => features.modules.includes(k)).map((k) => renderModule(MODULES[k]))}
+          </div>
+        ))}
 
         {/* Recent: objects the user actually touched (chats, deployments, ...), from store/recent.ts */}
         {!collapsed && recent.length > 0 && (
@@ -241,10 +261,30 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
 
         <div
           className={cn(
-            'flex h-[34px] items-center gap-0.5',
-            collapsed ? 'justify-center px-0' : 'justify-end px-[11px]',
+            'flex items-center gap-0.5',
+            collapsed ? 'flex-col justify-center px-0 pt-1' : 'h-[34px] justify-end px-[11px]',
           )}
         >
+          {collapsed && (
+            <ChromeIconButton
+              icon={<PanelLeftOpen size={13} />}
+              label={t('titlebar.expandSidebar')}
+              onClick={onToggle}
+              side="right"
+            />
+          )}
+          <ChromeIconButton
+            icon={<ThemeIcon size={13} />}
+            label={t(`theme.${settings.theme}` as MessageKey)}
+            onClick={() => update('theme', nextTheme)}
+            side="top"
+          />
+          <ChromeIconButton
+            icon={<BookOpen size={13} />}
+            label={t('common.docs')}
+            href={docsUrl}
+            side="top"
+          />
           <ChromeIconButton
             icon={<Settings size={13} />}
             label={t('sidebar.preferences')}

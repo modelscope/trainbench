@@ -1175,17 +1175,34 @@ async function waitUntilReady(task: DeployTask & { proc?: ChildProcess }): Promi
   }
 }
 
-/** Registers the deployment in models.json: immediately visible in the chat dropdown and the model management page */
+/** Adapter entry -> the name requests route to, mirroring swift's split_served_name (only a bare name before '=' splits, so a path containing '=' survives) and its adapter-N default for unnamed entries. */
+function adapterServedNames(adapters: string[]): string[] {
+  return adapters.map((item, index) => {
+    const eq = item.indexOf('=');
+    const head = eq > 0 ? item.slice(0, eq) : '';
+    return head && !head.includes('/') && !head.includes('\\') ? head : `adapter-${index + 1}`;
+  });
+}
+
+/** Model ids this deployment serves: the base served name plus one per named adapter (v5 routes a request to an adapter by its name, so base and adapter are comparable on one endpoint). merge_lora bakes the adapter into the weights, leaving no adapter name routable. */
+function deployedModelIds(task: DeployTask): string[] {
+  const ids = [task.servedName];
+  if (task.mergeLora) return ids;
+  for (const name of adapterServedNames(task.adapters ?? [])) {
+    if (!ids.includes(name)) ids.push(name);
+  }
+  return ids;
+}
+
+/** Registers the deployment in models.json: immediately visible in the chat dropdown and the model management page. A deployment serving named adapters registers each of them too, so the chat page can compare base and adapter side by side. */
 function registerDeployedModel(task: DeployTask): void {
   try {
-    const models = loadModels().filter((m) => m.id !== task.servedName);
-    models.push({
-      id: task.servedName,
-      baseUrl: `http://127.0.0.1:${task.port}/v1`,
-      apiKey: '',
-      model: task.servedName,
-      note: 'swift 部署',
-    });
+    const ids = deployedModelIds(task);
+    const models = loadModels().filter((m) => !ids.includes(m.id));
+    const baseUrl = `http://127.0.0.1:${task.port}/v1`;
+    for (const id of ids) {
+      models.push({ id, baseUrl, apiKey: '', model: id, note: 'swift 部署' });
+    }
     saveModels(models);
     task.registered = true;
   } catch (e) {
@@ -1196,7 +1213,8 @@ function registerDeployedModel(task: DeployTask): void {
 function unregisterDeployedModel(task: DeployTask): void {
   if (!task.registered) return;
   try {
-    saveModels(loadModels().filter((m) => m.id !== task.servedName));
+    const ids = deployedModelIds(task);
+    saveModels(loadModels().filter((m) => !ids.includes(m.id)));
     task.registered = false;
   } catch {
     /* best effort */
@@ -1545,6 +1563,37 @@ interface TrainMetric {
   extra?: Record<string, number>;
 }
 
+/* Metrics bound: a long run logs tens of thousands of steps, so memory and the 2s poll payload would grow without limit. Decimating keeps the whole step range (the x axis still starts at the first logged step) by keeping each bucket's lowest and highest loss, so spikes survive - an even sample would flatten them. */
+const METRICS_KEEP = 4000;
+const METRICS_WIRE = 2000;
+
+function decimateMetrics(metrics: TrainMetric[], limit: number): TrainMetric[] {
+  if (metrics.length <= limit) return metrics;
+  const buckets = Math.max(1, Math.floor((limit - 2) / 2));
+  const size = metrics.length / buckets;
+  /* The first and last points are pinned: the head is where the x axis starts, the tail is the current step and the dot drawn at the curve's end */
+  const out: TrainMetric[] = [metrics[0]];
+  for (let b = 0; b < buckets; b += 1) {
+    const from = Math.floor(b * size);
+    const to = Math.min(metrics.length, Math.floor((b + 1) * size));
+    if (from >= to) continue;
+    let lo = from;
+    let hi = from;
+    for (let i = from + 1; i < to; i += 1) {
+      const v = metrics[i].loss ?? Number.NEGATIVE_INFINITY;
+      if (v < (metrics[lo].loss ?? Number.NEGATIVE_INFINITY)) lo = i;
+      if (v > (metrics[hi].loss ?? Number.NEGATIVE_INFINITY)) hi = i;
+    }
+    const first = Math.min(lo, hi);
+    const second = Math.max(lo, hi);
+    if (metrics[first] !== metrics[0]) out.push(metrics[first]);
+    if (second !== first && metrics[second] !== metrics[0]) out.push(metrics[second]);
+  }
+  const last = metrics[metrics.length - 1];
+  if (out[out.length - 1] !== last) out.push(last);
+  return out;
+}
+
 interface TrainTask {
   id: string;
   /** User display name (rename); when unset the list falls back to 'model - tuner - dataset summary' */
@@ -1589,6 +1638,11 @@ interface TrainTask {
   /** Progress (tqdm frames) and metrics (loss lines) parsed from the training log */
   step?: number;
   totalSteps?: number;
+  /** Wall-clock progress from v5's step-line suffix ('elapsed=0:53:41  eta=0:10:00') */
+  elapsed?: string;
+  eta?: string;
+  /** Rollout aggregates v5 prints once per iteration, waiting for the step line they belong to */
+  pendingIteration?: Record<string, number>;
   metrics: TrainMetric[];
   proc?: ChildProcess;
 }
@@ -1675,7 +1729,7 @@ function syncTrainMetricsFile(task: TrainTask): void {
       }
     }
     if (metrics.length) {
-      task.metrics = metrics.slice(-500);
+      task.metrics = decimateMetrics(metrics, METRICS_KEEP);
       task.step = metrics[metrics.length - 1].step;
     }
   } catch {
@@ -1716,18 +1770,37 @@ function pushTrainLog(task: TrainTask, line: string): void {
     const rid = remoteRunIdFromLine(line);
     if (rid) task.remoteRunId = rid;
   }
-  /* The authoritative progress lines are swift.dev's own logger lines, e.g. [INFO:swift.dev] step 3  loss=2.2546  lr=5.000000e-05  grad_norm=11.3125  reward=0.0312 (the step 3/100 form with a total is also supported; algorithm-specific metrics such as DPO's rewards/margins=0.8541 or rewards/accuracies=85.0% may appear). tqdm frames must not be parsed: the log mixes in loading bars like 'Loading weights: 100%|...| 290/290' that would be mistaken for training progress. Parsing has two layers: step/loss/grad_norm/lr go to fixed fields (compatible with the historical frontend contract), and every other key=value goes to extra, so new training-side metrics plot automatically without the frontend maintaining an algorithm list. */
+  /* The authoritative progress lines are swift.dev's own logger lines, e.g. [INFO:swift.dev] step 3  loss=2.2546  lr=5.000000e-05  grad_norm=11.3125  reward=0.0312 (the step 3/100 form with a total is also supported; algorithm-specific metrics such as DPO's rewards/margins=0.8541 or rewards/accuracies=85.0% may appear). tqdm frames must not be parsed: the log mixes in loading bars like 'Loading weights: 100%|...| 290/290' that would be mistaken for training progress. Parsing has two layers: step/loss/grad_norm/lr go to fixed fields (compatible with the historical frontend contract), and every other key=value goes to extra, so new training-side metrics plot automatically without the frontend maintaining an algorithm list.
+     v5 appends a position suffix to every step line: '  [250/250]  elapsed=0:53:41  s/it=12.88  eta=0:10:00'. The total lives only there (metrics.jsonl carries no total_steps), so an unparsed suffix is what left the progress bar at '250 / 0'. The suffix keys are not metrics and must stay out of extra.
+     v5 also prints rollout aggregates once per iteration instead of on every step line ('iteration 3  adv=...  reward=...'): they belong to the steps that follow, so they are held until the next step line. */
   const m = line.match(/step (\d+)(?:\/(\d+))?/);
+  const position = line.match(/\[(\d+)\/(\d+)\]/);
+  const kv = /([A-Za-z_][\w/.\-]*)=([\d.]+(?:[eE][+-]?\d+)?)%?/g;
+  if (line.includes('swift.dev') && !m && /^iteration \d+/.test(line.replace(/^\[[^\]]*\]\s*/, ''))) {
+    /* Iteration-level aggregates: no step of their own, so they wait for the step line they describe */
+    const held: Record<string, number> = {};
+    for (const pair of line.matchAll(kv)) {
+      const value = Number(pair[2]);
+      if (Number.isFinite(value)) held[pair[1]] = value;
+    }
+    task.pendingIteration = held;
+    return;
+  }
   if (m && line.includes('swift.dev')) {
     task.step = Number(m[1]);
-    if (m[2]) task.totalSteps = Number(m[2]);
+    const total = position ? Number(position[2]) : m[2] ? Number(m[2]) : 0;
+    if (total > 0) task.totalSteps = total;
     /* When max_steps is set explicitly the total is that value (in epoch mode the log has no total, so the progress bar shows no percentage) */
     if (!task.totalSteps && typeof task.params.max_steps === 'number' && task.params.max_steps > 0) {
       task.totalSteps = task.params.max_steps;
     }
+    const elapsed = line.match(/\belapsed=([\d:]+)/)?.[1];
+    const eta = line.match(/\beta=([\d:]+)/)?.[1];
+    if (elapsed) task.elapsed = elapsed;
+    if (eta) task.eta = eta;
     /* Any key=value in the line: keys may contain slashes/underscores/alphanumerics; values may be scientific notation or percentages (85.0%). */
-    const extra: Record<string, number> = {};
-    const kv = /([A-Za-z_][\w/.\-]*)=([\d.]+(?:[eE][+-]?\d+)?)%?/g;
+    const extra: Record<string, number> = { ...(task.pendingIteration ?? {}) };
+    task.pendingIteration = undefined;
     let loss: number | undefined;
     let gradNorm: number | undefined;
     let lr: number | undefined;
@@ -1738,7 +1811,7 @@ function pushTrainLog(task: TrainTask, line: string): void {
       if (key === 'loss') loss = value;
       else if (key === 'grad_norm') gradNorm = value;
       else if (key === 'lr') lr = value;
-      else extra[key] = value;
+      else if (key !== 'elapsed' && key !== 's/it' && key !== 'eta') extra[key] = value;
     }
     if (loss !== undefined) {
       task.metrics.push({
@@ -1748,14 +1821,19 @@ function pushTrainLog(task: TrainTask, line: string): void {
         ...(lr !== undefined ? { lr } : {}),
         ...(Object.keys(extra).length ? { extra } : {}),
       });
-      if (task.metrics.length > 500) task.metrics.splice(0, task.metrics.length - 500);
+      if (task.metrics.length > METRICS_KEEP) task.metrics = decimateMetrics(task.metrics, METRICS_KEEP / 2);
     }
   }
 }
 
 function publicTrainTask(t: TrainTask) {
   const p = publicOf(t);
-  return { ...p, params: maskTrainParams(p.params), args: maskTrainArgs(p.args) };
+  return {
+    ...p,
+    metrics: decimateMetrics(p.metrics ?? [], METRICS_WIRE),
+    params: maskTrainParams(p.params),
+    args: maskTrainArgs(p.args),
+  };
 }
 
 /* Checkpoint lineage (~/.trainbench/train/<id>/lineage.json, written only by TrainBench): records the origin at creation (base/datasets/knobs/parent task) and appends the produced checkpoint list at terminal state. The agent reads it through list_checkpoints, so a checkpoint's origin and resumability do not have to be guessed by browsing directories. */

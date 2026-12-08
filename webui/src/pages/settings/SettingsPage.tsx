@@ -799,7 +799,14 @@ export function SettingsPage() {
           title={t('settings.chatDefaults')}
           desc={t('settings.chatDefaultsDesc')}
           extra={
-            <Button variant="ghost" size="sm" onClick={() => update('chatDefaults', { ...DEFAULTS.chatDefaults })}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                update('chatDefaults', { ...DEFAULTS.chatDefaults });
+                toast.success(t('settings.resetDone'));
+              }}
+            >
               <Undo2 /> {t('settings.chatDefaultsReset')}
             </Button>
           }

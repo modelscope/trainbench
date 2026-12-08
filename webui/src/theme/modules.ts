@@ -89,10 +89,16 @@ export const MODULE_ORDER: ModuleKey[] = ['chat', 'train', 'eval', 'export', 'de
 
 /* Order of the sidebar navigation: chat is the main entry and sits separately on top (hardcoded in Sidebar, not listed here); the remaining items form one ungrouped column. Historically they were split into three groups by workflow semantics (train / delivery / resources). The group headings were removed, and the three nested segments remain only to preserve where the order came from and to leave room for restoring grouping later. Independent of MODULE_ORDER: this table governs layout, MODULE_ORDER serves path lookup. */
 export const NAV_GROUPS: ModuleKey[][] = [
-  ['train', 'workflow', 'research'],
-  ['export', 'deploy', 'eval'],
-  ['scripts', 'plugins'],
+  ['train', 'workflow'],
+  ['eval', 'export', 'deploy'],
+  ['research', 'scripts', 'plugins'],
 ];
+
+export const CONFIGURE_MODULES: ReadonlySet<ModuleKey> = new Set(['train', 'workflow', 'deploy', 'eval', 'export']);
+
+export function moduleHistoryPath(module: ModuleMeta): string {
+  return CONFIGURE_MODULES.has(module.key) ? `${module.path}/history` : module.path;
+}
 
 /** Resolve the owning module from the current pathname, falling back to chat when not found */
 export function moduleOf(pathname: string): ModuleMeta {

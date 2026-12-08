@@ -129,22 +129,22 @@ function focusColor(primary: string, backgrounds: string[]): string {
 /** Ice blue matches the index.css boot fallback item by item; do not approximate the current look with the generator. */
 const ICE: Record<ColorMode, Palette> = {
   light: {
-    background: '#f6f7f9', foreground: '#252a36', card: '#ffffff', 'card-foreground': '#252a36',
-    popover: '#ffffff', 'popover-foreground': '#252a36', primary: '#3e4773', 'primary-foreground': '#f8f5f0',
-    secondary: '#edf0f8', 'secondary-foreground': '#353e5b', muted: '#eef1f5', 'muted-foreground': '#657084',
-    accent: '#e3e8f3', 'accent-foreground': '#353e5b', border: '#dde2ea', input: '#cbd3df', ring: '#4063a1',
-    sidebar: '#eef1f5', 'sidebar-foreground': '#252a36', 'sidebar-primary': '#3e4773',
-    'sidebar-primary-foreground': '#f8f5f0', 'sidebar-accent': '#e3e8f3', 'sidebar-accent-foreground': '#353e5b',
-    'sidebar-border': '#dde2ea', 'sidebar-ring': '#4063a1',
+    background: '#f4f6fa', foreground: '#202b40', card: '#ffffff', 'card-foreground': '#202b40',
+    popover: '#ffffff', 'popover-foreground': '#202b40', primary: '#4063a1', 'primary-foreground': '#ffffff',
+    secondary: '#e9effa', 'secondary-foreground': '#304d7d', muted: '#edf1f6', 'muted-foreground': '#586982',
+    accent: '#e3ebf8', 'accent-foreground': '#304d7d', border: '#dce3ee', input: '#bcc9dc', ring: '#4063a1',
+    sidebar: '#edf1f8', 'sidebar-foreground': '#202b40', 'sidebar-primary': '#4063a1',
+    'sidebar-primary-foreground': '#ffffff', 'sidebar-accent': '#dfe8f7', 'sidebar-accent-foreground': '#304d7d',
+    'sidebar-border': '#dce3ee', 'sidebar-ring': '#4063a1',
   },
   dark: {
-    background: '#141720', foreground: '#e8edf6', card: '#1b202c', 'card-foreground': '#e8edf6',
-    popover: '#222938', 'popover-foreground': '#e8edf6', primary: '#9aa5db', 'primary-foreground': '#16141f',
-    secondary: '#252e42', 'secondary-foreground': '#e8edf6', muted: '#202735', 'muted-foreground': '#a5afc1',
-    accent: '#2c364a', 'accent-foreground': '#f0f4fa', border: '#30394a', input: '#414d63', ring: '#6b78ad',
-    sidebar: '#181d28', 'sidebar-foreground': '#e8edf6', 'sidebar-primary': '#b7c0e6',
-    'sidebar-primary-foreground': '#1e1b2e', 'sidebar-accent': '#263146', 'sidebar-accent-foreground': '#f0f4fa',
-    'sidebar-border': '#30394a', 'sidebar-ring': '#6b78ad',
+    background: '#121821', foreground: '#e5ecf8', card: '#202b3b', 'card-foreground': '#e5ecf8',
+    popover: '#263348', 'popover-foreground': '#e5ecf8', primary: '#8daff0', 'primary-foreground': '#13213a',
+    secondary: '#253851', 'secondary-foreground': '#e5ecf8', muted: '#1d2938', 'muted-foreground': '#a7b5c9',
+    accent: '#2b405e', 'accent-foreground': '#f0f4fa', border: '#35465e', input: '#465a75', ring: '#83abf7',
+    sidebar: '#182130', 'sidebar-foreground': '#e5ecf8', 'sidebar-primary': '#8daff0',
+    'sidebar-primary-foreground': '#13213a', 'sidebar-accent': '#253851', 'sidebar-accent-foreground': '#f0f4fa',
+    'sidebar-border': '#35465e', 'sidebar-ring': '#83abf7',
   },
 };
 

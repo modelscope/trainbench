@@ -27,6 +27,8 @@ import { AiChatPanel, messageId, reconcileEngineMessages, toEngineDisplay, userM
 import { EngineApprovalCard } from './EngineApprovalCard';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from './ui/sheet';
 import { SelectInput } from './FormField';
+import { ModelPicker } from './ModelPicker';
+import { useChatModelGroups } from '@/hooks/useChatModelGroups';
 import type { ModuleKey } from '@/theme/modules';
 import { MODULES } from '@/theme/modules';
 
@@ -188,7 +190,7 @@ export function PageAssistant({
         /* Dedup-merge manually added MS inference entries with the popularity list (overlaps shown once) */
         const merged = mergeMsModels(ms, configs);
         setModelConfigs(merged);
-        setModel((prev) => prev || ms?.default || merged[0]?.id || '');
+        setModel((prev) => (prev && merged.some((c) => c.id === prev && c.alive !== false)) ? prev : ms?.default || merged.find((c) => c.alive !== false)?.id || '');
       } catch {
         /* Model list unreachable: the selector shows no available models and sending is blocked */
       }
@@ -197,7 +199,7 @@ export function PageAssistant({
   /* Global model selection memory (same settings.aiModel as the orchestration page assistant): a page-specified initialModel (creation intent prefill) wins and is not overridden by memory */
   useEffect(() => {
     if (initialModel) return;
-    if (settings.aiModel && modelConfigs.some((c) => c.id === settings.aiModel)) {
+    if (settings.aiModel && modelConfigs.some((c) => c.id === settings.aiModel && c.alive !== false)) {
       setModel(settings.aiModel);
     }
   }, [settings.aiModel, modelConfigs, initialModel]);
@@ -692,7 +694,7 @@ export function PageAssistant({
 
   const send = async () => {
     const text = draft.trim();
-    if (!text || streaming || !model) return;
+    if (!text || streaming || !model || !modelConfigs.some((c) => c.id === model && c.alive !== false)) return;
     /* Create the record when there is no chat (first send of a new chat), title from the first sentence; continuing only refreshes the time */
     const conv = convId || `c${Date.now().toString(36)}`;
     const isNew = !convId;
@@ -729,15 +731,11 @@ export function PageAssistant({
     }
   };
 
-  const modelOptions = [
-    ...modelConfigs.map((m) => ({ value: m.id, label: m.id })),
-    /* A model carried over by a continued chat may not be in models.json (e.g. the demo-mode default model): add a same-name option so the selector shows it instead of an empty value - whether sending succeeds is up to server auth. */
-    ...(model && !modelConfigs.some((m) => m.id === model) ? [{ value: model, label: model }] : []),
-  ];
+  const modelGroups = useChatModelGroups(modelConfigs);
   /* The chat list only shows this page's own chats: each page's assistant keeps its own conversation stream, invisible to the others and absent from ChatPage. A continued chat brought from a home-page AI creation (no page tag) is not in the list, but add an entry if it is currently open - the user must be able to switch back after leaving. */
   const pageChats = chats.filter((c) => c.page === module);
   const convOptions = [
-    { value: '', label: t('assistant.newSession') },
+    { value: '__new_session__', label: t('assistant.newSession') },
     ...pageChats.map((c) => ({ value: c.id, label: titleTr.get(c.title) ?? c.title })),
     ...(convId && !pageChats.some((c) => c.id === convId)
       ? chats.filter((c) => c.id === convId).map((c) => ({ value: c.id, label: titleTr.get(c.title) ?? c.title }))
@@ -765,23 +763,22 @@ export function PageAssistant({
 
         {/* Model and session dropdowns + multimodal attachment entry. The model only executes the next turn (history is model-agnostic); a session defaults to new, but any existing one can be resumed. The paperclip picks images (compressed to the multimodal effective resolution) submitted with the turn. File selection must be triggered by a user gesture and the input is reset after use, otherwise re-picking the same image won't fire onChange. */}
         <div className="border-border/60 flex items-center gap-2 border-t px-4 py-2.5">
-          <SelectInput
+          <ModelPicker
             value={model}
             onChange={switchModel}
-            options={modelOptions}
-            placeholder={t('assistant.noModel')}
-            disabled={!modelOptions.length || streaming}
-            className="text-muted-foreground h-7 flex-1 gap-1.5 truncate border-0 px-2 text-xs shadow-none"
+            groups={modelGroups}
+            disabled={streaming}
+            className="h-9 min-w-0 flex-1 text-sm shadow-none"
           />
           <SelectInput
-            value={convId}
-            onChange={switchConv}
+            value={convId || '__new_session__'}
+            onChange={(v) => switchConv(v === '__new_session__' ? '' : v)}
             options={convOptions}
             disabled={streaming}
-            className="text-muted-foreground h-7 flex-1 gap-1.5 truncate border-0 px-2 text-xs shadow-none"
+            className="text-muted-foreground h-9 flex-1 gap-1.5 truncate border-0 px-2 text-sm shadow-none"
           />
           <label
-            className="border-border/60 text-muted-foreground hover:bg-secondary flex h-7 w-7 flex-none cursor-pointer items-center justify-center rounded-md border"
+            className="border-border/60 text-muted-foreground hover:bg-secondary flex h-9 w-9 flex-none cursor-pointer items-center justify-center rounded-md border"
             title={t('assistant.attachImage')}
           >
             <Paperclip className="size-3.5" />

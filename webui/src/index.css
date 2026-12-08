@@ -8,36 +8,37 @@
 /* Neutral grey workspace with the SWIFT logo's blue-purple accents; layout, font sizes and radii unchanged. Accent tokens still come from #4063a1 → #3e4773 → #54447a. Status, chart and port colors keep their own semantics; --titlebar remains a separate dark canvas/code background. Ice-blue boot fallback kept here; Settings presets and custom accent colors are managed by theme/palettes.ts. System font stack supports offline use. */
 :root {
   /* Cards one step lighter than the workspace; overlays are layered from cards by shadow. */
-  --background: #f6f7f9;
-  --foreground: #252a36;
+  color-scheme: light;
+  --background: #f4f6fa;
+  --foreground: #202b40;
   --card: #ffffff;
-  --card-foreground: #252a36;
+  --card-foreground: #202b40;
   --popover: #ffffff;
-  --popover-foreground: #252a36;
+  --popover-foreground: #202b40;
 
-  --primary: #3e4773;
-  --primary-foreground: #f8f5f0;
+  --primary: #4063a1;
+  --primary-foreground: #ffffff;
   /* Secondary background carries only a hint of blue-purple, used for the selected state without tinting the whole workspace. */
-  --secondary: #edf0f8;
-  --secondary-foreground: #353e5b;
-  --muted: #eef1f5;
-  --muted-foreground: #657084;
-  --accent: #e3e8f3;
-  --accent-foreground: #353e5b;
+  --secondary: #e9effa;
+  --secondary-foreground: #304d7d;
+  --muted: #edf1f6;
+  --muted-foreground: #586982;
+  --accent: #e3ebf8;
+  --accent-foreground: #304d7d;
   --destructive: #c62828;
   --destructive-foreground: #fdfbf7;
-  --border: #dde2ea;
-  --input: #cbd3df;
+  --border: #dce3ee;
+  --input: #bcc9dc;
   --ring: #4063a1;
 
   /* Shell and content area share the same light tone; the active item keeps the indigo primary. */
-  --sidebar: #eef1f5;
-  --sidebar-foreground: #252a36;
-  --sidebar-primary: #3e4773;
-  --sidebar-primary-foreground: #f8f5f0;
-  --sidebar-accent: #e3e8f3;
-  --sidebar-accent-foreground: #353e5b;
-  --sidebar-border: #dde2ea;
+  --sidebar: #edf1f8;
+  --sidebar-foreground: #202b40;
+  --sidebar-primary: #4063a1;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #dfe8f7;
+  --sidebar-accent-foreground: #304d7d;
+  --sidebar-border: #dce3ee;
   --sidebar-ring: #4063a1;
   /* Colored port lines still sit on a separate dark canvas and do not lighten with the shell. */
   --titlebar: #181527;
@@ -49,7 +50,7 @@
   --chart-4: #2f6f8f;
   --chart-5: #8a5fa6;
 
-  --radius: 0.5rem;
+  --radius: 0.75rem;
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -96,35 +97,36 @@
 
 .dark {
   /* Neutral blue-grey dark base; shell, content and overlays are told apart by surface lightness. */
-  --background: #141720;
-  --foreground: #e8edf6;
-  --card: #1b202c;
-  --card-foreground: #e8edf6;
-  --popover: #222938;
-  --popover-foreground: #e8edf6;
+  color-scheme: dark;
+  --background: #121821;
+  --foreground: #e5ecf8;
+  --card: #202b3b;
+  --card-foreground: #e5ecf8;
+  --popover: #263348;
+  --popover-foreground: #e5ecf8;
 
-  --primary: #9aa5db;
-  --primary-foreground: #16141f;
-  --secondary: #252e42;
-  --secondary-foreground: #e8edf6;
-  --muted: #202735;
-  --muted-foreground: #a5afc1;
-  --accent: #2c364a;
+  --primary: #8daff0;
+  --primary-foreground: #13213a;
+  --secondary: #253851;
+  --secondary-foreground: #e5ecf8;
+  --muted: #1d2938;
+  --muted-foreground: #a7b5c9;
+  --accent: #2b405e;
   --accent-foreground: #f0f4fa;
   --destructive: #ef5350;
   --destructive-foreground: #1d1a29;
-  --border: #30394a;
-  --input: #414d63;
-  --ring: #6b78ad;
+  --border: #35465e;
+  --input: #465a75;
+  --ring: #83abf7;
 
-  --sidebar: #181d28;
-  --sidebar-foreground: #e8edf6;
-  --sidebar-primary: #b7c0e6;
-  --sidebar-primary-foreground: #1e1b2e;
-  --sidebar-accent: #263146;
+  --sidebar: #182130;
+  --sidebar-foreground: #e5ecf8;
+  --sidebar-primary: #8daff0;
+  --sidebar-primary-foreground: #13213a;
+  --sidebar-accent: #253851;
   --sidebar-accent-foreground: #f0f4fa;
-  --sidebar-border: #30394a;
-  --sidebar-ring: #6b78ad;
+  --sidebar-border: #35465e;
+  --sidebar-ring: #83abf7;
   --titlebar-accent: #d9a825;
   --titlebar: #131020;
 
@@ -228,6 +230,33 @@
   --shadow-lg: var(--shadow-lg);
   --shadow-xl: var(--shadow-xl);
   --shadow-2xl: var(--shadow-2xl);
+}
+
+.config-layout {
+  grid-template-columns: minmax(0, 1fr);
+}
+.config-layout :is([data-slot='input'], [data-slot='select-trigger']) {
+  min-height: 40px;
+  font-size: 14px;
+}
+.config-layout textarea {
+  font-size: 14px;
+}
+.config-layout [data-slot='toggle-group-item'] {
+  min-height: 36px;
+  font-size: 14px;
+}
+@media (min-width: 1200px) {
+  .config-layout {
+    grid-template-columns: minmax(0, 1fr) 360px;
+  }
+  .config-sidebar {
+    position: sticky;
+    top: calc(var(--module-nav-h, 0px) + 24px);
+    max-height: calc(var(--app-content-h) - var(--module-nav-h, 0px) - 48px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
 }
 
 @layer base {

@@ -46,7 +46,7 @@ export const router = createBrowserRouter([
 
       {
         path: 'train',
-        element: <ModuleWorkspace module={MODULES.train} configure={<TrainNewPage />} history={<TrainListPage />} />,
+        element: <ModuleWorkspace key={MODULES.train.key} module={MODULES.train} configure={<TrainNewPage />} history={<TrainListPage />} />,
         children: [
           { index: true, element: <></> },
           { path: 'history', element: <></> },
@@ -61,7 +61,7 @@ export const router = createBrowserRouter([
 
       {
         path: 'eval',
-        element: <ModuleWorkspace module={MODULES.eval} configure={<EvalNewPage />} history={<EvalListPage />} />,
+        element: <ModuleWorkspace key={MODULES.eval.key} module={MODULES.eval} configure={<EvalNewPage />} history={<EvalListPage />} />,
         children: [{ index: true, element: <></> }, { path: 'history', element: <></> }, { path: 'new', element: <NewTaskRedirect path="/eval" /> }],
       },
       { path: 'eval/:id/result', element: <EvalDetailPage tab="result" /> },
@@ -70,7 +70,7 @@ export const router = createBrowserRouter([
 
       {
         path: 'export',
-        element: <ModuleWorkspace module={MODULES.export} configure={<ExportNewPage />} history={<ExportListPage />} />,
+        element: <ModuleWorkspace key={MODULES.export.key} module={MODULES.export} configure={<ExportNewPage />} history={<ExportListPage />} />,
         children: [{ index: true, element: <></> }, { path: 'history', element: <></> }, { path: 'new', element: <NewTaskRedirect path="/export" /> }],
       },
       { path: 'export/:id/artifact', element: <ExportDetailPage tab="artifact" /> },
@@ -79,7 +79,7 @@ export const router = createBrowserRouter([
 
       {
         path: 'deploy',
-        element: <ModuleWorkspace module={MODULES.deploy} configure={<DeployNewPage />} history={<DeployListPage />} />,
+        element: <ModuleWorkspace key={MODULES.deploy.key} module={MODULES.deploy} configure={<DeployNewPage />} history={<DeployListPage />} />,
         children: [{ index: true, element: <></> }, { path: 'history', element: <></> }, { path: 'new', element: <NewTaskRedirect path="/deploy" /> }],
       },
       { path: 'deploy/:id/overview', element: <DeployDetailPage tab="overview" /> },
@@ -88,7 +88,7 @@ export const router = createBrowserRouter([
 
       {
         path: 'workflow',
-        element: <ModuleWorkspace module={MODULES.workflow} configure={<WorkflowEditorPage />} history={<WorkflowListPage />} defaultTab="history" />,
+        element: <ModuleWorkspace key={MODULES.workflow.key} module={MODULES.workflow} configure={<WorkflowEditorPage />} history={<WorkflowListPage />} defaultTab="history" showConfigureTab={false} />,
         children: [{ index: true, element: <></> }, { path: 'history', element: <></> }, { path: 'new', element: <></> }, { path: ':id/edit', element: <></> }],
       },
 

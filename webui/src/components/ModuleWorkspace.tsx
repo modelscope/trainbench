@@ -8,10 +8,12 @@ import { listTrains } from '@/api/train';
 import { useT } from '@/i18n';
 import type { ModuleMeta } from '@/theme/modules';
 
-export function ModuleWorkspace({ module, configure, history, defaultTab = 'configure' }: {
+export function ModuleWorkspace({ module, configure, history, defaultTab = 'configure', showConfigureTab = true }: {
   module: ModuleMeta; configure: ReactNode; history: ReactNode;
   /** 'history' for modules whose root is the list (workflow): the module root renders the list and the configure tab points at the create route until an editor URL is visited. */
   defaultTab?: 'configure' | 'history';
+  /** Workflow passes false: it has no configure form -- the editor is entered from the list's New-flow dialog and row actions, so a configure tab would only duplicate those entries (its reused-instance stale href even sent users to the deploy page). */
+  showConfigureTab?: boolean;
 }) {
   const location = useLocation();
   const { pathname, search } = location;
@@ -63,7 +65,7 @@ export function ModuleWorkspace({ module, configure, history, defaultTab = 'conf
     <div className="module-workspace" style={{ '--module-nav-h': '48px' } as CSSProperties}>
       <nav aria-label={t(module.label)} className="sticky top-0 z-20 flex h-12 items-center gap-1 border-b bg-background px-4 sm:px-8">
         {[
-          { to: configHref.current, label: t('module.configure'), active: !isHistory },
+          ...(showConfigureTab ? [{ to: configHref.current, label: t('module.configure'), active: !isHistory }] : []),
           { to: `${module.path}/history`, label: t('module.history'), active: isHistory },
         ].map((tab) => <NavLink key={tab.to} to={tab.to} end
           className={cn('inline-flex h-9 items-center rounded-lg px-4 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',

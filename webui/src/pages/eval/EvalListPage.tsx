@@ -72,7 +72,6 @@ export function EvalListPage() {
         tasks={viewTasks}
         onAssistant={() => setAssistantOpen(true)}
         options={{
-          createText: t('ev.newEval'),
           sourceLabel: t('ev.modelUnderTest'),
           showProgress: true,
           onRefresh: refresh,

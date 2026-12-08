@@ -47,6 +47,7 @@ export function EvalDetailPage({ tab }: { tab: 'result' | 'log' }) {
   const [assistantOpen, setAssistantOpen] = useState(false);
   const { settings } = useSettings();
   const [infos, setInfos] = useState<EvalTaskInfo[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [log, setLog] = useState<string[]>([]);
 
   const refresh = useCallback(async () => {
@@ -55,6 +56,7 @@ export function EvalDetailPage({ tab }: { tab: 'result' | 'log' }) {
     } catch {
       /* keep last frame */
     }
+    setLoaded(true);
   }, []);
 
   useEffect(() => {
@@ -145,6 +147,7 @@ export function EvalDetailPage({ tab }: { tab: 'result' | 'log' }) {
       <TaskDetailShell
         module={MODULES.eval}
         tasks={task ? [task] : []}
+        loading={!loaded}
         onAssistant={() => setAssistantOpen(true)}
         tabs={tabs}
         activeTab={tab}

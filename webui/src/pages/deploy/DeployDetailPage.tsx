@@ -55,6 +55,7 @@ export function DeployDetailPage({ tab }: { tab: 'overview' | 'log' }) {
   const { settings } = useSettings();
   const navigate = useNavigate();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [infos, setInfos] = useState<DeployTaskInfo[]>([]);
   const [log, setLog] = useState<string[]>([]);
   const [running, setRunning] = useState(false);
@@ -70,6 +71,7 @@ export function DeployDetailPage({ tab }: { tab: 'overview' | 'log' }) {
     } catch {
       /* keep last frame */
     }
+    setLoaded(true);
   }, [id]);
 
   useEffect(() => {
@@ -167,6 +169,7 @@ print(resp.choices[0].message.content)`;
       <TaskDetailShell
         module={MODULES.deploy}
         tasks={tasks}
+        loading={!loaded}
         onAssistant={() => setAssistantOpen(true)}
         tabs={tabs}
         activeTab={tab}

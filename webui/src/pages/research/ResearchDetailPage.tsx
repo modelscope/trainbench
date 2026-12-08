@@ -16,6 +16,7 @@ export function ResearchDetailPage({ tab }: { tab: 'iterations' | 'events' | 'sc
   const { t } = useT();
   const { id } = useParams();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [session, setSession] = useState<ResearchSession | null>(null);
   /* Data-plane translation context (panel data/title/goal): research pages have no model selector, so the shared hook supplies the global AI model memory; stays empty (original text shown) when the list is unreachable. All hooks stay above the early return below. */
   const trCtx = useTrCtx();
@@ -30,6 +31,7 @@ export function ResearchDetailPage({ tab }: { tab: 'iterations' | 'events' | 'sc
     } catch {
       /* keep last frame */
     }
+    setLoaded(true);
   }, []);
 
   useEffect(() => {
@@ -63,7 +65,7 @@ export function ResearchDetailPage({ tab }: { tab: 'iterations' | 'events' | 'sc
   if (!id) return null;
   if (!session) {
     return (
-      <TaskDetailShell module={MODULES.research} tasks={viewTasks} tabs={[]} activeTab={tab} onRefresh={refresh} />
+      <TaskDetailShell module={MODULES.research} tasks={viewTasks} loading={!loaded} tabs={[]} activeTab={tab} onRefresh={refresh} />
     );
   }
 
@@ -78,6 +80,7 @@ export function ResearchDetailPage({ tab }: { tab: 'iterations' | 'events' | 'sc
     <TaskDetailShell
       module={MODULES.research}
       tasks={viewTasks}
+      loading={!loaded}
       tabs={tabs}
       activeTab={tab}
       onRefresh={refresh}

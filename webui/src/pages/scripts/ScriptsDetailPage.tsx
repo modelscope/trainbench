@@ -39,6 +39,7 @@ export function ScriptsDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [loaded, setLoaded] = useState(false);
   /* Raw task table: rerun needs script/args */
   const [raw, setRaw] = useState<ScriptTaskInfo[]>([]);
   const [log, setLog] = useState<string[]>([]);
@@ -54,6 +55,7 @@ export function ScriptsDetailPage() {
     } catch {
       /* keep last frame */
     }
+    setLoaded(true);
   }, []);
 
   useEffect(() => {
@@ -89,6 +91,7 @@ export function ScriptsDetailPage() {
       <TaskDetailShell
         module={MODULES.scripts}
         tasks={tasks}
+        loading={!loaded}
         tabs={tabs}
         activeTab="log"
         onAssistant={() => setAssistantOpen(true)}

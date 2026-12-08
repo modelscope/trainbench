@@ -375,7 +375,7 @@ export function ParallelPlanner({
                 /* Derived card count over-budget warning: this group's usage + other groups' usage > card pool */
                 const overPool = g.cards * Math.max(1, g.count) + othersCards(g) > pool;
                 return (
-                  <div key={g.key} className="border-border/60 rounded-lg border p-3" style={{ borderLeft: `3px solid ${g.color}` }}>
+                  <div key={g.key} className="rounded-lg border p-3" style={{ borderColor: `color-mix(in oklab, ${g.color} 25%, var(--border))`, background: `color-mix(in oklab, ${g.color} 4%, var(--card))` }}>
                     {/* One-row header: group name + GPU count + description on the left, flag preview on the right (truncated when long, full text on hover) */}
                     <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                       <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
@@ -420,16 +420,6 @@ export function ParallelPlanner({
                             onChange={(v) => setSpec(g.key, d.key, v)}
                           />
                         ))}
-                        {backend === 'transformers' && g.key === 'model' && (
-                          <div className="col-span-2 flex items-center gap-1">
-                            <span className="text-muted-foreground w-10 font-mono text-[11px]">ZeRO</span>
-                            <SegmentedControl
-                              value={String(draft.zero)}
-                              onChange={(v) => setDraft({ ...draft, zero: Number(v) as ParallelPlan['zero'] })}
-                              options={[0, 1, 2, 3].map((z) => ({ value: String(z), label: String(z) }))}
-                            />
-                          </div>
-                        )}
                       </div>
                     )}
                   </div>

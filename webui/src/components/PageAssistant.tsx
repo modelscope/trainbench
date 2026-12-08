@@ -17,6 +17,7 @@ import {
   fetchConvHistory,
   fetchPendingPageTools,
   resolvePageTool,
+  newConvId,
   type PageToolSpec,
 } from '@/api/turns';
 import { listSkills, buildSkillsSystem } from '@/api/skills';
@@ -696,7 +697,7 @@ export function PageAssistant({
     const text = draft.trim();
     if (!text || streaming || !model || !modelConfigs.some((c) => c.id === model && c.alive !== false)) return;
     /* Create the record when there is no chat (first send of a new chat), title from the first sentence; continuing only refreshes the time */
-    const conv = convId || `c${Date.now().toString(36)}`;
+    const conv = convId || newConvId();
     const isNew = !convId;
     if (isNew) setConvId(conv);
     const title = text.length > 16 ? `${text.slice(0, 16)}…` : text;

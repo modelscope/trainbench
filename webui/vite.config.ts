@@ -9,10 +9,10 @@ import { join, resolve, sep, dirname, extname, relative, isAbsolute } from 'node
 import { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { readFileSync, writeFileSync, appendFileSync, renameSync, rmSync, statfsSync, mkdirSync, existsSync, readdirSync, statSync, realpathSync, createReadStream, openSync, readSync, closeSync } from 'node:fs';
-import { type ServerResponse } from 'node:http';
+import { type IncomingMessage, type ServerResponse } from 'node:http';
 import { createInterface } from 'node:readline';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { connect, createServer } from 'node:net';
+import { connect, createServer, isIP } from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
 import { createTurnEngine, type TurnEngineHandle } from './server/turnEngine';
 import { currentVisitorKey } from './server/visitorContext';
@@ -1034,7 +1034,15 @@ async function grepFiles(
   });
 }
 
-async function readJsonBody(req: { on?: any; }): Promise<any> {
+async function readJsonBody(req: { on?: any; headers?: Record<string, string | string[] | undefined> }): Promise<any> {
+  /* CSRF guard: a page on another origin can only send a `text/plain` / form body without a CORS
+   * preflight, and the dev server grants no cross-origin JSON preflight. A browser request (one with an
+   * Origin header) must therefore be JSON; a non-browser caller sends no Origin and is unaffected. */
+  const origin = req.headers?.origin;
+  const contentType = String(req.headers?.['content-type'] ?? '');
+  if (origin && contentType && !contentType.startsWith('application/json')) {
+    throw new Error('cross-origin requests must send application/json');
+  }
   const chunks: Buffer[] = [];
   await new Promise<void>((resolve, reject) => {
     req.on('data', (c: Buffer) => chunks.push(c));
@@ -1948,6 +1956,8 @@ function isTwinkleEndpoint(baseUrl: string): boolean {
   return roots.some((root) => base === root || base.startsWith(`${root}/api/v1`));
 }
 
+}
+
 /** OpenAI-compatible base of a twinkle-server gateway: --eval_url is handed to an OpenAI client verbatim, and the gateway serves chat/completions under its /api/v1 route prefix (the swift remote-training client appends that prefix itself). The bare gateway root therefore gets the prefix here; an address that already carries /v1 or /api/v1 is used as is. */
 function twinkleOpenAiBase(baseUrl: string): string {
   const base = baseUrl.replace(/\/+$/, '');
@@ -1961,7 +1971,10 @@ function effectiveRemoteEndpoint(
   if (task.params.mode !== 'remote') return null;
   const pref = remoteEndpointPref();
   /* Trailing slash is stripped at the source: argv injection (twinkle_client does not strip it and would produce //api/v1), lineage and fetch all share this value */
-  const baseUrl = (String(task.params.server_base_url ?? '').trim() || pref.baseUrl || twinkleDefaultBase()).replace(/\/+$/, '');
+  /* Visitors never choose the endpoint: expo keeps the machine's configured gateway, so a task-level
+   * base URL cannot aim the machine credential (or a visitor token) at an arbitrary host. */
+  const ownBase = launchMode() === 'expo' ? '' : String(task.params.server_base_url ?? '').trim();
+  const baseUrl = (ownBase || pref.baseUrl || twinkleDefaultBase()).replace(/\/+$/, '');
   /* '***' is the persisted/display mask, never a credential: treat it as absent so a masked
      value copied back into a new task falls through to the preference injection chain. */
   const rawKey = String(task.params.server_api_key ?? '').trim();
@@ -4306,7 +4319,7 @@ function readSkillDocFile(
   offset?: number,
   limit?: number,
 ): { content: string; offset: number; lines: number; reachedEnd: boolean } | null {
-  if (!skill || !file || !file.endsWith('.md')) return null;
+  if (!skill || !/^[A-Za-z0-9_-]+$/.test(skill) || !file || !file.endsWith('.md')) return null;
   const root = dirname(fileURLToPath(import.meta.url));
   const bases = [swiftSkillsRoot(), join(root, 'public', 'skills', hubSkillGroup())];
   for (const base of bases) {
@@ -4335,6 +4348,19 @@ function swiftApiPlugin(): Plugin {
     configureServer(server) {
       /* The single-instance lock comes before everything: the single-writer file surface must not let two TrainBench instances step on each other */
       acquireTrainbenchLock(server);
+      /* Client allowlist: refuse requests from addresses outside TRAINBENCH_ALLOWED_HOSTS */
+      server.middlewares.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
+        if (clientMayConnect(req)) return next();
+        res.statusCode = 403;
+        res.end('TrainBench: this client is not in TRAINBENCH_ALLOWED_HOSTS.');
+      });
+      const listenHost = server.config.server.host;
+      if (!isLoopbackListen(listenHost) && !(allowedClients.length > 0 && !anyoneMayConnect)) {
+        console.warn(
+          `[trainbench] listening on ${listenHost === true ? 'all interfaces' : listenHost}: anyone who can reach this port can use ` +
+            'TrainBench (there is no login). Set TRAINBENCH_ALLOWED_HOSTS to the client IPs that may connect.',
+        );
+      }
       /* One-time move of the single-file research ledger into the per-owner directory */
       migrateLegacyResearch();
       /* Loopback calls made by agent tools carry the token of the turn that is running: the fetch wrapper reads the AsyncLocalStorage store and attaches it to requests aimed at this server only (a visitor's token never reaches a third-party endpoint). Installed once per process - a vite config restart reruns configureServer. */
@@ -4525,7 +4551,7 @@ function swiftApiPlugin(): Plugin {
             if (!key) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式需要访客令牌（x-swift-api-key）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoTokenRequired') }));
               return;
             }
             const owner = researchOwnerOf(key);
@@ -4537,13 +4563,13 @@ function swiftApiPlugin(): Plugin {
               if (!id || !body.baseUrl || !body.model) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: 'id / baseUrl / model 必填' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvModelConnRequired') }));
                 return;
               }
               if (machine.some((m) => m.id === id)) {
                 res.statusCode = 409;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: `连接名 ${id} 已被运行机器上的配置占用，请换一个名字` }));
+                res.end(JSON.stringify({ error: tStatic('api.srvModelIdTaken', { id }) }));
                 return;
               }
               const prev = mine.find((m) => m.id === id);
@@ -4566,7 +4592,7 @@ function swiftApiPlugin(): Plugin {
             if (machine.some((m) => m.id === id)) {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式不修改运行机器上的模型配置' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoNoModelConfigChange') }));
               return;
             }
             if (!mine.some((m) => m.id === id)) {
@@ -4584,7 +4610,7 @@ function swiftApiPlugin(): Plugin {
             const body = (await readJsonBody(req)) as StoredModel;
             if (!body.id || !body.baseUrl || !body.model) {
               res.statusCode = 400;
-              res.end(JSON.stringify({ error: 'id / baseUrl / model 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvModelConnRequired') }));
               return;
             }
             const models = loadModels();
@@ -4623,7 +4649,7 @@ function swiftApiPlugin(): Plugin {
                 res.statusCode = 409;
                 res.setHeader('Content-Type', 'application/json');
                 res.end(JSON.stringify({
-                  error: '该模型是活部署：请先在部署页停止，再删除登记（直接删除会让进程脱离管理、继续占用 GPU）',
+                  error: tStatic('api.srvLiveDeployDelete'),
                 }));
                 return;
               }
@@ -4704,7 +4730,7 @@ function swiftApiPlugin(): Plugin {
             if (launchMode() === 'expo') {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式不保存配置到运行机器' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveConfig') }));
               return;
             }
             const body = (await readJsonBody(req)) as { path?: string };
@@ -4712,20 +4738,20 @@ function swiftApiPlugin(): Plugin {
             if (!raw) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'path 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPathRequired') }));
               return;
             }
             const abs = resolve(raw);
             if (abs === sep) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '不能登记文件系统根目录' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvRootIsFsRoot') }));
               return;
             }
             if (!existsSync(abs) || !statSync(abs).isDirectory()) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `目录不存在: ${abs}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPathNotFound', { path: abs }) }));
               return;
             }
             const roots = loadDataRoots();
@@ -4758,7 +4784,7 @@ function swiftApiPlugin(): Plugin {
           if (launchMode() === 'expo' && (req.method === 'POST' || req.method === 'DELETE')) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不允许在运行机器上执行任务' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoLocalTask') }));
             return;
           }
           const url = new URL(req.url ?? '/', 'http://local');
@@ -5037,14 +5063,14 @@ function swiftApiPlugin(): Plugin {
             if (local && !local.model) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '本地直评需要 local.model（底座模型）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvLocalEvalNeedsBase') }));
               return;
             }
             /* Exhibition mode: a local direct eval would occupy this machine's GPUs */
             if (launchMode() === 'expo' && local) {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式不支持本机直评（会占用运行机器的显卡）：请用远端网关形态 remote: { baseUrl, model, adapterUri }' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoNoLocalEval') }));
               return;
             }
             const remote = remoteBody
@@ -5058,14 +5084,14 @@ function swiftApiPlugin(): Plugin {
             if (remote && (!remote.baseUrl || !remote.model)) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '远端网关评测需要 remote.baseUrl 与 remote.model' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvRemoteEvalNeedsTarget') }));
               return;
             }
             const config = local || remote ? undefined : resolveModel(String(body.modelId), visitorKey(req));
             if (!local && !remote && !config) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `未配置的模型: ${body.modelId}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvModelNotRegistered', { id: body.modelId }) }));
               return;
             }
             const items = (Array.isArray(body.items) ? body.items : [])
@@ -5081,7 +5107,7 @@ function swiftApiPlugin(): Plugin {
             if (!items.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '至少选择一个评测集' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNoDatasetSelected') }));
               return;
             }
                         /* Local direct eval is a GPU-occupying job (api mode hits a remote endpoint): it goes through the same GPU slot/disk guard as training/export/deploy, so manual submits cannot collide with a running training. */
@@ -5195,7 +5221,7 @@ function swiftApiPlugin(): Plugin {
           if (launchMode() === 'expo' && (req.method === 'POST' || req.method === 'DELETE')) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不允许在运行机器上执行任务' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoLocalTask') }));
             return;
           }
           const url = new URL(req.url ?? '/', 'http://local');
@@ -5253,31 +5279,31 @@ function swiftApiPlugin(): Plugin {
             if (!model) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '底座模型必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvBaseModelRequired') }));
               return;
             }
             if (!mergeLora && !quantMethod && !pushToHub) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '至少选择一个导出操作（合并 / 量化 / 推送）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNoExportOpSelected') }));
               return;
             }
             if (mergeLora && !adapters) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '合并 LoRA 需要填 adapter（训练 checkpoint）路径' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvMergeNeedsAdapter') }));
               return;
             }
             if ((quantMethod === 'awq' || quantMethod === 'gptq') && !calibDataset) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `${quantMethod} 量化需要校准数据集` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvQuantNeedsDataset', { method: quantMethod }) }));
               return;
             }
             if (pushToHub && !hubModelId) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '推送 Hub 需要填 hub_model_id' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPushNeedsHubId') }));
               return;
             }
             const id = `export-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -5389,7 +5415,7 @@ function swiftApiPlugin(): Plugin {
             if (doc === null) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '没有这份技能文档（只放行技能目录内的 .md 文件）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvSkillDocMissing') }));
               return;
             }
             res.setHeader('Content-Type', 'application/json');
@@ -5488,7 +5514,7 @@ function swiftApiPlugin(): Plugin {
             if (launchMode() === 'expo') {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式不保存配置到运行机器' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveConfig') }));
               return;
             }
             const body = await readJsonBody(req);
@@ -5535,7 +5561,7 @@ function swiftApiPlugin(): Plugin {
           if (launchMode() === 'expo' && (req.method === 'POST' || req.method === 'DELETE')) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不保存配置到运行机器' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveConfig') }));
             return;
           }
           const url = new URL(req.url ?? '/', 'http://local');
@@ -5933,7 +5959,7 @@ function swiftApiPlugin(): Plugin {
           if (launchMode() === 'expo' && (req.method === 'POST' || req.method === 'DELETE')) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不保存配置到运行机器' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveConfig') }));
             return;
           }
           const url = new URL(req.url ?? '/', 'http://local');
@@ -5965,7 +5991,7 @@ function swiftApiPlugin(): Plugin {
             if (!graph || !Array.isArray(graph.nodes)) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '创建编排需要画布声明（nodes 数组，可为空=空白画布）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvCanvasDeclarationRequired') }));
               return;
             }
             const now = new Date().toISOString();
@@ -6095,7 +6121,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               res.statusCode = 500;
               res.setHeader('Content-Type', 'application/json');
               res.end(JSON.stringify({
-                error: `升级服务失败（exit=${exitCode ?? 'spawn-error'}）`,
+                error: tStatic('api.srvUpgradeFailed', { code: exitCode ?? 'spawn-error' }),
                 detail: (stderrTail.join('') || raw || '').slice(-2000),
               }));
               return;
@@ -6146,20 +6172,20 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             if (!graph.nodes.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '画布声明不完整：需要至少一个节点' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvCanvasEmpty') }));
               return;
             }
             if (launchMode() === 'expo' && expoWorkflowBlocked(graph)) {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式仅支持 ray 集群或 remote 的编排' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoOrchestrationRemoteOnly') }));
               return;
             }
             const warmFull = remoteFullParamNodes(graph);
             if (warmFull.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `remote 资源仅支持 LoRA：模型节点 ${warmFull.join('、')} 的 train_type=full 请改为 lora` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvRemoteLoraOnlyNodes', { nodes: warmFull.join('、') }) }));
               return;
             }
             const session = ensureSession(key, graph);
@@ -6177,21 +6203,21 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             if (!graph.nodes.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '画布声明不完整：需要至少一个节点' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvCanvasEmpty') }));
               return;
             }
             /* Tier guard runs before ensureSession: a rejected tier must never spawn a session process */
             if (launchMode() === 'expo' && expoWorkflowBlocked(graph)) {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式仅支持 ray 集群或 remote 的编排' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoOrchestrationRemoteOnly') }));
               return;
             }
             const fullNodes = remoteFullParamNodes(graph);
             if (fullNodes.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `remote 资源仅支持 LoRA：模型节点 ${fullNodes.join('、')} 的 train_type=full 请改为 lora` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvRemoteLoraOnlyNodes', { nodes: fullNodes.join('、') }) }));
               return;
             }
             const target = String(body?.target ?? '').trim() || undefined;
@@ -6204,7 +6230,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             if (['queued', 'running', 'stopping', 'releasing'].includes(session.state)) {
               res.statusCode = 409;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'busy: 会话正在处理一次图调用', id: session.id }));
+              res.end(JSON.stringify({ error: tStatic('api.srvSessionBusy'), id: session.id }));
               return;
             }
             // Claim the submit window before the first await; if update fails, the previous graph must never run.
@@ -6248,7 +6274,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               const requestId = sendSessionCommand(s, { op: 'run', target, mode, steps });
               if (!requestId) {
                 s.state = 'lost';
-                return { status: 500, body: { error: '会话进程不可写（已退出）', id: s.id } };
+                return { status: 500, body: { error: tStatic('api.srvSessionNotWritable'), id: s.id } };
               }
               return {
                 status: 200,
@@ -6294,12 +6320,12 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             const requestId = sendSessionCommand(session, { op: segs[1] });
             if (!requestId) {
               res.statusCode = 500;
-              res.end(JSON.stringify({ error: '会话进程不可写（已退出）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvSessionNotWritable') }));
               return;
             }
             const reply = await waitForReply(session, requestId, 10_000);
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify(reply ?? { ok: false, error: `${segs[1]} 超时` }));
+            res.end(JSON.stringify(reply ?? { ok: false, error: tStatic('api.srvStepTimeout', { step: segs[1] }) }));
             return;
           }
           /* Stop this graph invocation: session and resident resources are kept (bounded prefetch may continue in the background) */
@@ -6345,12 +6371,12 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             });
             if (!requestId) {
               res.statusCode = 500;
-              res.end(JSON.stringify({ error: '会话进程不可写（已退出）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvSessionNotWritable') }));
               return;
             }
             const reply = await waitForReply(session, requestId, 30_000);
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify(reply ?? { ok: false, error: 'preview 超时' }));
+            res.end(JSON.stringify(reply ?? { ok: false, error: tStatic('api.srvPreviewTimeout') }));
             return;
           }
           res.statusCode = 405;
@@ -6399,7 +6425,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               if (!endpoint) {
                 res.statusCode = 409;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: 'remote 训练未配置 server 端点（任务级参数或全局偏好）' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvRemoteEndpointMissing') }));
                 return;
               }
               if (!task.remoteRunId) {
@@ -6430,7 +6456,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
                 /* Server unreachable/404: pass the error body straight to the caller (visible in UI state); never silently degrade to an empty list */
                 res.statusCode = 502;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: `server 侧 checkpoint 枚举失败: ${String(e)}` }));
+                res.end(JSON.stringify({ error: tStatic('api.srvServerCheckpointListFailed', { reason: String(e) }) }));
               }
               return;
             }
@@ -6517,7 +6543,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               } catch (e) {
                 res.statusCode = 502;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: `server 侧 checkpoint 清理失败: ${String(e)}` }));
+                res.end(JSON.stringify({ error: tStatic('api.srvServerCheckpointCleanFailed', { reason: String(e) }) }));
               }
               return;
             }
@@ -6532,7 +6558,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               for (const v of victims) rmSync(join(task.outputDir, v.name), { recursive: true, force: true });
             } catch (e) {
               res.statusCode = 500;
-              res.end(JSON.stringify({ error: `清理失败: ${String(e)}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvCleanFailed', { reason: String(e) }) }));
               return;
             }
             writeTrainLineage(task);
@@ -6582,7 +6608,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             /* If the local absolute path does not exist, the loader treats it as a hub id, probes the network and runs the full timeout; fail fast first */
             if (dataset.startsWith('/') && !existsSync(dataset)) {
               res.statusCode = 400;
-              res.end(JSON.stringify({ error: `路径不存在: ${dataset}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPathNotFound', { path: dataset }) }));
               return;
             }
             let stdout = '';
@@ -6671,7 +6697,7 @@ if (req.method === 'POST' && !seg0) {
               if (body.mode === 'code' || pmode !== 'remote') {
                 res.statusCode = 403;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: '展览模式仅支持 mode=remote 的训练' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvExpoRemoteTrainOnly') }));
                 return;
               }
             }
@@ -6681,7 +6707,7 @@ if (req.method === 'POST' && !seg0) {
               if (!code.trim()) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: '代码不能为空' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvCodeEmpty') }));
                 return;
               }
               const gpus = (Array.isArray(body.gpus) ? body.gpus : [])
@@ -6766,7 +6792,7 @@ if (req.method === 'POST' && !seg0) {
               if (!key) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: '展览模式需要访客令牌（x-swift-api-key）作为远端训练凭据' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvExpoTrainTokenRequired') }));
                 return;
               }
               /* The visitor's token is the only remote-training credential here: a value coming from a stale snapshot or from a machine-side form must not outrank it */
@@ -6775,7 +6801,7 @@ if (req.method === 'POST' && !seg0) {
               if (localRefs.length) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: `展览模式仅支持 hub 数据集 id，本机路径不可用：${localRefs.join(', ')}` }));
+                res.end(JSON.stringify({ error: tStatic('api.srvExpoHubDatasetOnly', { refs: localRefs.join(', ') }) }));
                 return;
               }
             }
@@ -6788,7 +6814,7 @@ if (req.method === 'POST' && !seg0) {
               if (!RL_TYPES.has(rlType)) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: `不支持的 rl_type: ${rlType}（dpo/kto/orpo/cpo/simpo/rm/grpo/ppo/rft/gkd/opsd/mopd）` }));
+                res.end(JSON.stringify({ error: tStatic('api.srvUnsupportedRlType', { type: rlType }) }));
                 return;
               }
               params.rl_type = rlType;
@@ -6803,13 +6829,13 @@ if (req.method === 'POST' && !seg0) {
             if (!model) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '模型必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvModelRequired') }));
               return;
             }
             if (!datasets.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '至少选择一个训练数据集' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNoTrainDatasetSelected') }));
               return;
             }
             const id = `train-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -6819,7 +6845,7 @@ if (req.method === 'POST' && !seg0) {
               && (tuner !== 'lora' || splitExtraArgs(extraArgs ?? '').some((a) => a === '--tuner' || a.startsWith('--tuner=')))) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'remote 训练仅支持 LoRA：远端服务只在常驻基座上挂 adapter，不支持全参或 trainable_tokens。请将 tuner 设为 lora，并去掉额外参数中的 --tuner' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvRemoteTrainLoraOnly') }));
               return;
             }
             /* Remote endpoint snapshot is pinned per task: task params > global preferences > hub defaults (ms→modelscope.cn/twinkle, hf→modelscope.ai/twinkle, read live per hubMode). The resolved result is written back to params.server_base_url — list/detail show where this training run actually runs, with the same field semantics as resume restoration (argv→params); credentials are not pinned (server_api_key keeps its injection chain via task params or global preferences). Reachability is probed before pinning: the CLI retries forever on an unreachable endpoint, so failing to connect within 3s rejects creation with 400 and the error is shown on the creation form. */
@@ -6832,7 +6858,7 @@ if (req.method === 'POST' && !seg0) {
                   res.statusCode = 400;
                   res.setHeader('Content-Type', 'application/json');
                   res.end(JSON.stringify({
-                    error: `remote 端点不可达：${err instanceof Error ? err.message : String(err)}——请确认 twinkle-server 已启动，或地址/端口填写正确`,
+                    error: tStatic('api.srvRemoteUnreachable', { reason: err instanceof Error ? err.message : String(err) }),
                   }));
                   return;
                 }
@@ -6970,7 +6996,7 @@ if (req.method === 'POST' && !seg0) {
           if (launchMode() === 'expo' && (req.method === 'POST' || req.method === 'DELETE')) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不允许在运行机器上执行任务' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoLocalTask') }));
             return;
           }
           const url = new URL(req.url ?? '/', 'http://local');
@@ -7046,7 +7072,7 @@ if (req.method === 'POST' && !seg0) {
             if (!script) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'script 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvScriptRequired') }));
               return;
             }
             /* args is passed to spawn element by element with no shell concatenation — no injection surface */
@@ -7057,13 +7083,13 @@ if (req.method === 'POST' && !seg0) {
             if (!abs || !withinRealRoots(abs, [workspaceRoot()])) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '脚本路径超出工作空间（只能在 ~/.trainbench/workspace 内执行）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvScriptOutsideWorkspace') }));
               return;
             }
             if (!existsSync(abs)) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `工作空间里没有这个文件: ${script}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvScriptMissing', { script }) }));
               return;
             }
             /* A script may be a multi-file directory: the entry file is found by conventional names (python-style main.py / run.py / __main__.py first, then shell/node-style main.sh / run.sh / main.bash / main.js / index.js / main.mjs / index.mjs); if none is found, the error suggests filling in the full file path. script is rewritten to the 'directory/entry' form — the list, log command line and detail createCommand then show the file that actually runs, no longer misleading. */
@@ -7079,7 +7105,7 @@ if (req.method === 'POST' && !seg0) {
                 res.setHeader('Content-Type', 'application/json');
                 res.end(
                   JSON.stringify({
-                    error: `目录 ${script} 里没有约定入口文件（main.py / run.py / main.sh / main.js / index.js 等）；或改填脚本文件的完整路径`,
+                    error: tStatic('api.srvScriptEntryMissing', { script }),
                   }),
                 );
                 return;
@@ -7136,7 +7162,7 @@ if (req.method === 'POST' && !seg0) {
             /* Shell command scripts are excluded from the save system: one-off glue is not worth saving and should not appear in the selection surface */
             if (hasSaved && ['.sh', '.bash'].includes(extname(task.script).toLowerCase())) {
               res.statusCode = 400;
-              res.end(JSON.stringify({ error: 'shell 脚本不参与保存' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvShellScriptNotSaved') }));
               return;
             }
             if (hasName) {
@@ -7239,13 +7265,13 @@ if (req.method === 'POST' && !seg0) {
               if (!visitorKey(req)) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: '展览模式需要访客令牌（x-swift-api-key）' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvExpoTokenRequired') }));
                 return;
               }
               if (metric.kind === 'custom' || mode !== 'checkpoint') {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: '展览模式仅支持 evalscope 基准 + checkpoint 时机：自定义判分需要脚本，训练中/并行评测需要本机显卡' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvExpoChallengerLimited') }));
                 return;
               }
             }
@@ -7294,7 +7320,7 @@ if (req.method === 'POST' && !seg0) {
             if (missing.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `缺少必填字段: ${missing.join(', ')}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvMissingFields', { fields: missing.join(', ') }) }));
               return;
             }
             /* Only the owner's ledger file is written, and the owner's earlier sessions are kept: another visitor's sessions are never rewritten, and creating a session must not drop the ones already there */
@@ -7530,7 +7556,7 @@ if (req.method === 'POST' && !seg0) {
             if (!valid) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `没有这个组件模板: ${name || '(空)'}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvChallengerTemplateMissing', { name: name || '(空)' }) }));
               return;
             }
             const dest = join(workspaceRoot(), 'challenger', `${name}.py`);
@@ -7539,7 +7565,7 @@ if (req.method === 'POST' && !seg0) {
               res.setHeader('Content-Type', 'application/json');
               res.end(
                 JSON.stringify({
-                  error: `workspace/challenger/${name}.py 已存在（可能是改过的继承版）；要重装先删掉它`,
+                  error: tStatic('api.srvChallengerExists', { name }),
                 }),
               );
               return;
@@ -7566,7 +7592,7 @@ if (req.method === 'POST' && !seg0) {
           if (launchMode() === 'expo') {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不保存对话到运行机器' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveChat') }));
             return;
           }
           if (req.method === 'GET') {
@@ -7639,13 +7665,13 @@ if (req.method === 'POST' && !seg0) {
               if (pageTools.some((p) => tools.includes(p.name) || p.name === 'create_link')) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: 'page tool 名与注册表工具名冲突' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvPageToolNameClash') }));
                 return;
               }
               if (JSON.stringify(pageTools).length > 100_000) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: 'pageTools 体积超限' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvPageToolsTooLarge') }));
                 return;
               }
             }
@@ -7656,7 +7682,7 @@ if (req.method === 'POST' && !seg0) {
             if (!text || !models.length || !engine) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'text 与 models 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvTextModelsRequired') }));
               return;
             }
             /* Page-level approval bypass master switch: on the engine side it approves every approval of that turn with the same semantics */
@@ -7762,7 +7788,7 @@ if (req.method === 'POST' && !seg0) {
             if (!model) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'model 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvModelRequired') }));
               return;
             }
             engine?.abortTurn(conv, model);
@@ -7778,7 +7804,7 @@ if (req.method === 'POST' && !seg0) {
             if (!from || !to) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'from/to 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvFromToRequired') }));
               return;
             }
             const current = readConvs();
@@ -7806,7 +7832,7 @@ if (req.method === 'POST' && !seg0) {
             if (!model || !callId) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'model 与 callId 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvModelCallIdRequired') }));
               return;
             }
             const raw = typeof body.result === 'string' ? body.result : '';
@@ -7883,7 +7909,7 @@ if (req.method === 'POST' && !seg0) {
             if (!command) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'command 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvCommandRequired') }));
               return;
             }
             engine?.addAllowedCommand(command);
@@ -7897,7 +7923,7 @@ if (req.method === 'POST' && !seg0) {
             if (!conv) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'conv 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvConvRequired') }));
               return;
             }
             engine?.setBypass(conv, body.on === true);
@@ -7952,7 +7978,7 @@ if (req.method === 'POST' && !seg0) {
           if (!config) {
             res.statusCode = 404;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: `未配置的模型: ${body.model}` }));
+            res.end(JSON.stringify({ error: tStatic('api.srvModelNotRegistered', { id: body.model }) }));
             return;
           }
           /* MS inference endpoints authenticate with the server-resolved MS PAT (settings
@@ -7991,8 +8017,9 @@ if (req.method === 'POST' && !seg0) {
           if (!upstream.ok) {
             try {
               const upstreamText = await upstream.clone().text().catch(() => '');
+              /* Under TRAINBENCH_HOME (0600), not /tmp: the record holds the whole conversation */
               appendFileSync(
-                '/tmp/chat-reject.jsonl',
+                join(swiftHome(), 'chat-reject.jsonl'),
                 JSON.stringify({
                   ts: new Date().toISOString(),
                   model: String(body.model),
@@ -8001,7 +8028,7 @@ if (req.method === 'POST' && !seg0) {
                   sanitized,
                   requestBody: body,
                 }) + '\n',
-                'utf-8',
+                { encoding: 'utf-8', mode: 0o600 },
               );
             } catch {
               /* Persist failure does not affect forwarding */
@@ -8052,7 +8079,7 @@ if (req.method === 'POST' && !seg0) {
           if (launchMode() === 'expo') {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不保存配置到运行机器' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveConfig') }));
             return;
           }
           if (req.method === 'POST') {
@@ -8092,7 +8119,7 @@ if (req.method === 'POST' && !seg0) {
           if (!body.query) {
             res.statusCode = 400;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: 'query 必填' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvQueryRequired') }));
             return;
           }
           const { tavilyKey } = loadSearch();
@@ -8117,7 +8144,7 @@ if (req.method === 'POST' && !seg0) {
             }
             res.statusCode = 502;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: `Tavily 搜索失败: ${detail || upstream.status}` }));
+            res.end(JSON.stringify({ error: tStatic('api.srvTavilyFailed', { reason: detail || upstream.status }) }));
             return;
           }
           const data = (await upstream.json()) as {
@@ -8165,11 +8192,18 @@ if (req.method === 'POST' && !seg0) {
           let abs: string | null;
           let baseRoot: string;
           if (body.root === 'external') {
+            /* Exhibition mode: the registered roots belong to the host machine, not to the visitors */
+            if (launchMode() === 'expo') {
+              res.statusCode = 403;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoNoExternalRoots') }));
+              return;
+            }
             abs = confineExternal(body.path ?? '');
             if (!abs) {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '路径不在任何已登记的外部数据目录 内（偏好设置 → 外部数据目录）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPathOutsideExternalRoots') }));
               return;
             }
             baseRoot = externalRootOf(abs) ?? abs;
@@ -8179,7 +8213,7 @@ if (req.method === 'POST' && !seg0) {
               if (!swiftEnv) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: '当前 python 环境未装 swift，无源码可读' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvSwiftSourceUnavailable') }));
                 return;
               }
               /* swift.__file__ is the package's __init__.py; the package root is its parent directory */
@@ -8192,7 +8226,7 @@ if (req.method === 'POST' && !seg0) {
             if (!abs || !withinRealRoots(abs, [baseRoot])) {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '路径超出允许的根目录' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPathOutsideAllowedRoots') }));
               return;
             }
           }
@@ -8200,7 +8234,7 @@ if (req.method === 'POST' && !seg0) {
           if (launchMode() === 'expo' && (body.op === 'write' || body.op === 'edit')) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不保存文件到运行机器' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveFile') }));
             return;
           }
           /* Exhibition mode: the session directories hold every visitor's orchestration declaration and run log, so they are not readable through the shared workspace (grep skips the directory below) */
@@ -8211,7 +8245,7 @@ if (req.method === 'POST' && !seg0) {
           ) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式下会话目录不对访客开放' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoSessionDirClosed') }));
             return;
           }
           /* The swift source root and external data roots are read-only: only list / read allowed */
@@ -8232,7 +8266,7 @@ if (req.method === 'POST' && !seg0) {
             if (!existsSync(abs) || !statSync(abs).isDirectory()) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `不是目录: ${body.path}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNotDir', { path: body.path }) }));
               return;
             }
             const entries = readdirSync(abs).map((name) => ({
@@ -8247,7 +8281,7 @@ if (req.method === 'POST' && !seg0) {
             if (!existsSync(abs) || statSync(abs).isDirectory()) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `不是文件: ${body.path}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNotFile', { path: body.path }) }));
               return;
             }
             /* Line-range read: streams a slice of large files (GB-scale data), not bound by the 512KB whole-read limit */
@@ -8271,7 +8305,7 @@ if (req.method === 'POST' && !seg0) {
             if (statSync(abs).size > 512 * 1024) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '文件超过 512KB，超出工具单次读取上限' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvFileTooLarge') }));
               return;
             }
             res.setHeader('Content-Type', 'application/json');
@@ -8283,7 +8317,7 @@ if (req.method === 'POST' && !seg0) {
             if (!pattern) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'grep 需要 pattern（正则）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvGrepNeedsPattern') }));
               return;
             }
             let re: RegExp;
@@ -8292,13 +8326,13 @@ if (req.method === 'POST' && !seg0) {
             } catch (e) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `正则无效: ${e}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvInvalidRegex', { reason: String(e) }) }));
               return;
             }
             if (!existsSync(abs)) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `路径不存在: ${body.path}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPathNotFound', { path: body.path }) }));
               return;
             }
             const maxResults =
@@ -8332,7 +8366,7 @@ if (req.method === 'POST' && !seg0) {
             if (!existsSync(abs) || statSync(abs).isDirectory()) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `不是文件: ${body.path}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNotFile', { path: body.path }) }));
               return;
             }
             const ext = extname(abs).toLowerCase();
@@ -8348,7 +8382,7 @@ if (req.method === 'POST' && !seg0) {
               if (statSync(abs).size > 512 * 1024) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: 'JSON 超过 512KB，结构不定型无法画像——用 read_file 的行范围读片段' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvJsonTooLarge') }));
                 return;
               }
               let data: unknown;
@@ -8357,7 +8391,7 @@ if (req.method === 'POST' && !seg0) {
               } catch (e) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: `JSON 解析失败: ${e}` }));
+                res.end(JSON.stringify({ error: tStatic('api.srvJsonParseFailed', { reason: String(e) }) }));
                 return;
               }
               const records = Array.isArray(data) ? data.filter((x) => x && typeof x === 'object') : [data];
@@ -8393,7 +8427,7 @@ if (req.method === 'POST' && !seg0) {
             }
             res.statusCode = 400;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '只支持 .csv / .tsv / .jsonl / .json 文件的画像' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvProfileUnsupportedFile') }));
             return;
           }
           if (body.op === 'edit') {
@@ -8402,19 +8436,19 @@ if (req.method === 'POST' && !seg0) {
             if (!oldString) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'oldString 不能为空' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvOldStringEmpty') }));
               return;
             }
             if (oldString === newString) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'oldString 与 newString 相同，没有可执行的替换' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvEditNoop') }));
               return;
             }
             if (!existsSync(abs) || statSync(abs).isDirectory()) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `不是文件: ${body.path}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNotFile', { path: body.path }) }));
               return;
             }
             const content = readFileSync(abs, 'utf-8');
@@ -8423,7 +8457,7 @@ if (req.method === 'POST' && !seg0) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
               res.end(
-                JSON.stringify({ error: 'oldString 在文件里找不到；内容可能已被改过，先 read_file 看当前内容再定锚点' }),
+                JSON.stringify({ error: tStatic('api.srvEditAnchorMissing') }),
               );
               return;
             }
@@ -8432,7 +8466,7 @@ if (req.method === 'POST' && !seg0) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
               res.end(
-                JSON.stringify({ error: `oldString 出现了 ${count} 次，不唯一；扩大锚点上下文使它唯一，或显式 replace_all` }),
+                JSON.stringify({ error: tStatic('api.srvEditAnchorAmbiguous', { count }) }),
               );
               return;
             }
@@ -8456,7 +8490,7 @@ if (req.method === 'POST' && !seg0) {
           }
           res.statusCode = 400;
           res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ error: 'op 必须是 list / read / grep / profile / write / edit' }));
+          res.end(JSON.stringify({ error: tStatic('api.srvInvalidOp') }));
         } catch (e) {
           res.statusCode = 500;
           res.setHeader('Content-Type', 'application/json');
@@ -8477,13 +8511,13 @@ if (req.method === 'POST' && !seg0) {
           if (launchMode() === 'expo') {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不在运行机器上执行命令' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoShell') }));
             return;
           }
           if (!body.cmd || typeof body.cmd !== 'string') {
             res.statusCode = 400;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: 'cmd 必填' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvCmdRequired') }));
             return;
           }
           const verdict = classifyShell(body.cmd);
@@ -8506,11 +8540,29 @@ if (req.method === 'POST' && !seg0) {
   };
 }
 
-/* Vite 403s requests whose Host is neither localhost nor an IP address. Behind a reverse proxy (container platforms, hosted notebooks) the Host is the proxy's public domain, so set TRAINBENCH_ALLOWED_HOSTS to the domains in front of this server: comma-separated host names or .suffixes; 'true' disables the check. */
-const extraAllowedHosts = String(process.env.TRAINBENCH_ALLOWED_HOSTS ?? '')
+/* Who may reach TrainBench (no login). By default only this machine. TRAINBENCH_ALLOWED_HOSTS lists the
+ * clients that may connect, comma-separated: an IP matches the address the request comes from (a request
+ * through a reverse proxy carries the proxy's address), a host name matches the request's Host header
+ * (vite refuses other host names). A list opens the listen address; TRAINBENCH_HOST pins it instead.
+ * 'true', TRAINBENCH_HOST=0.0.0.0 or `--host 0.0.0.0` listens for everyone and logs a warning. */
+const allowedClients = String(process.env.TRAINBENCH_ALLOWED_HOSTS ?? '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
+const anyoneMayConnect = process.env.TRAINBENCH_ALLOWED_HOSTS?.trim() === 'true';
+const allowedClientIps = new Set(allowedClients.filter((entry) => isIP(entry) !== 0));
+const extraAllowedHosts = allowedClients.filter((entry) => isIP(entry) === 0);
+
+const isLoopbackListen = (host: boolean | string | undefined): boolean =>
+  !host || host === 'localhost' || host === '127.0.0.1' || host === '::1';
+
+function clientMayConnect(req: IncomingMessage): boolean {
+  /* Only a list that names client IPs filters by address: a host-name list is already enforced by vite */
+  if (allowedClientIps.size === 0) return true;
+  if (extraAllowedHosts.includes((req.headers.host ?? '').split(':')[0])) return true;
+  const address = (req.socket.remoteAddress ?? '').replace(/^::ffff:/i, '');
+  return address === '::1' || address.startsWith('127.') || allowedClientIps.has(address);
+}
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), swiftApiPlugin()],
@@ -8520,10 +8572,10 @@ export default defineConfig({
     },
   },
   server: {
-    host: true,
+    host: process.env.TRAINBENCH_HOST || (allowedClients.length > 0 && !anyoneMayConnect ? true : '127.0.0.1'),
     port: 5180,
     strictPort: false,
-    allowedHosts: process.env.TRAINBENCH_ALLOWED_HOSTS?.trim() === 'true' ? true : extraAllowedHosts,
+    allowedHosts: anyoneMayConnect ? true : extraAllowedHosts,
     // fs.inotify.max_user_watches is only 8192 on this machine and already used up by large-repo indexers,
     // so inotify would crash with ENOSPC. TrainBench has few files of its own; polling is more robust.
     watch: {

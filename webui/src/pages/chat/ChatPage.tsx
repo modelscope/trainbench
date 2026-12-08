@@ -68,6 +68,7 @@ import {
   resolvePageTool,
   deleteConv,
   moveConvBuckets,
+  newConvId,
 } from '@/api/turns';
 import { useSettings } from '@/settings/SettingsContext';
 import { useRemoteLoras } from '@/hooks/useRemoteListing';
@@ -1144,7 +1145,7 @@ export function ChatPage() {
     /* Send the session token when the target columns include an MS login default model (same auth rule as page-side at the engine proxy) */
     const apiKey = targets.some((x) => needsToken(x)) ? token : undefined;
     /* With no conversation (hero first send / right after 'New chat') create one titled from the first sentence; continuing only refreshes the time */
-    const conv = activeConv || `c${Date.now().toString(36)}`;
+    const conv = activeConv || newConvId();
     if (!activeConv) setActiveConv(conv);
     /* The send side keeps 'URL <-> current conversation' in sync: if the URL lags behind activeConv it is rewritten (replace: address only, no history entry). SSE subscription and the convParam restore chain are both keyed on the URL, so a stale URL leaves the turn unwatched: it still runs and persists on the server while the page receives no increments (button state is restored by the sync event after subscribing). The convParam effect's if branch is idempotent with the setActiveConv/setStarted here, so send state is not reset */
     if (convParam !== conv) setSearchParams({ conv }, { replace: true });

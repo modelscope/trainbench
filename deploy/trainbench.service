@@ -7,6 +7,8 @@ After=network.target
 Type=simple
 WorkingDirectory=/opt/trainbench/webui
 Environment=TRAINBENCH_MODE=expo
+# The unit serves the host's own port; the app itself defaults to 127.0.0.1. Keep the service behind the host firewall / reverse proxy.
+Environment=TRAINBENCH_HOST=0.0.0.0
 Environment=SWIFT_PYTHON=/opt/swift-venv/bin/python
 Environment=PORT=5180
 ExecStart=/usr/bin/node scripts/start.mjs

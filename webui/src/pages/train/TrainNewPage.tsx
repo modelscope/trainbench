@@ -876,6 +876,9 @@ export function TrainNewPage() {
         </Field>
       );
     }
+    /* Expo visitors never choose the twinkle-server address: the server runs the task against the
+     * machine's configured gateway whatever the field holds, so the field is shown read-only. */
+    const endpointLocked = f.key === 'server_base_url' && launch === 'expo';
     return (
       <Field label={t(f.label)} hint={f.hint && t(f.hint)}>
         <DefaultInput
@@ -884,6 +887,7 @@ export function TrainNewPage() {
           onAcceptDefault={() => { if (suggested !== undefined) setParam(f.key, suggested); }}
           placeholder={f.placeholderKey ? t(f.placeholderKey) : f.placeholder}
           onChange={(e) => setParam(f.key, e.target.value)}
+          readOnly={endpointLocked}
           className="h-10 text-sm"
         />
       </Field>

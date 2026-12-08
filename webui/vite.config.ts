@@ -4848,11 +4848,19 @@ function swiftApiPlugin(): Plugin {
               ...(extraArgs.length ? { extraArgs: String(body.extraArgs).trim() } : {}),
             };
             deployTasks.set(id, task);
+            /* ms-swift names the public model after --served_model_name (or the model basename
+               when absent) and rejects an adapter whose key equals that name ("Adapter names
+               conflict with base models"). With adapter routing the public name therefore falls
+               back to the base model's basename, while the served name stays on the adapter key;
+               the gateway routes both ({model_name: adapter, base_model: public_name}), which is
+               what the chat/compare flow expects. Merged deployments have no routing entries, so
+               the served name keeps applying to the merged weights. */
+            const publicName = adapters.length && !mergeLora ? model.split('/').filter(Boolean).pop()! : servedName;
             const spawnArgs = [
               '-m', 'swift.dev.cli.deploy',
               '--model', model,
               '--infer_backend', engine,
-              '--served_model_name', servedName,
+              '--served_model_name', publicName,
               /* Multiple adapters produce multiple values (HfArgumentParser nargs); name=path syntax is parsed uniformly by the config layer */
               ...(adapters.length ? ['--adapters', ...adapters] : []),
               /* Merge a single adapter into the weights: merged at startup, requests skip adapter routing */

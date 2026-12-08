@@ -157,7 +157,7 @@ function Composer({ big, state }: { big?: boolean; state: ComposerState }) {
     <div
       className={cn(
         'bg-card border-border w-full rounded-2xl border p-3.5',
-        big && 'max-w-[720px] shadow-lg',
+        big && 'max-w-[800px] shadow-lg',
       )}
     >
       {/* Height doesn't use antd's autoSize: the shadcn textarea has field-sizing-content and grows with content, so a single max-h equals the old maxRows. */}
@@ -218,14 +218,17 @@ function Composer({ big, state }: { big?: boolean; state: ComposerState }) {
         </label>
         <Chip active={state.web} onClick={() => state.setWeb(!state.web)} icon={<Globe />} label={t('chat.webSearch')} />
         <Chip active={state.code} onClick={() => state.setCode(!state.code)} icon={<FlaskConical />} label={t('nav.research')} />
-        <div className="ms-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
+        {/* Width adapts to the model name: flex-1 (basis 0) lets the outer flex-wrap keep this group on the
+            same row regardless of the label length -- the group then fills the leftover space and the picker
+            shrinks (truncate) inside it under pressure, so a long model id never breaks the row */}
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-2">
           {/* When there are no model configs the picker still opens: the trailing entry jumps to the token settings anchor instead of looking dead */}
           <ModelPicker
             value={state.model}
             onChange={state.setModel}
             groups={state.modelGroups}
             disabled={state.streaming}
-            className="h-9 w-auto max-w-56 rounded-lg px-2.5 text-sm shadow-none"
+            className="h-9 w-auto max-w-full rounded-lg px-2.5 text-sm shadow-none"
           />
           {/* 权限只影响本会话工具审批，不授予额外系统访问权。 */}
           <DropdownMenu>
@@ -235,7 +238,7 @@ function Composer({ big, state }: { big?: boolean; state: ComposerState }) {
                 variant="ghost"
                 size="sm"
                 className={cn(
-                  'text-foreground h-9 gap-1.5 rounded-lg px-2.5 text-sm font-normal',
+                  'text-foreground h-9 shrink-0 gap-1.5 rounded-lg px-2.5 text-sm font-normal',
                   state.noApproval && 'bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary font-medium',
                 )}
               >
@@ -244,16 +247,19 @@ function Composer({ big, state }: { big?: boolean; state: ComposerState }) {
                 <ChevronDown className="opacity-60" />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-[188px]">
+            <DropdownMenuContent align="end" className="min-w-[240px]">
               <DropdownMenuItem onClick={() => state.setNoApproval(false)}>
                 <span className="flex-1">{t('chat.approvalRequired')}</span>
                 {!state.noApproval && <Check size={14} />}
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => state.setNoApproval(true)}>
-                <span className="flex-1">{t('chat.approvalSkip')}</span>
-                {state.noApproval && <Check size={14} />}
+              {/* The hint is this option's own second line: scoped inside the item, it cannot read as a caption for the whole menu */}
+              <DropdownMenuItem onClick={() => state.setNoApproval(true)} className="items-start">
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span>{t('chat.approvalSkip')}</span>
+                  <span className="mt-0.5 text-xs leading-5 font-normal text-muted-foreground">{t('chat.fullAccessHint')}</span>
+                </span>
+                {state.noApproval && <Check size={14} className="mt-0.5 shrink-0" />}
               </DropdownMenuItem>
-              <p className="max-w-64 border-t px-2 py-2 text-xs leading-5 text-muted-foreground">{t('chat.fullAccessHint')}</p>
             </DropdownMenuContent>
           </DropdownMenu>
           {/* Send / stop button: switches to stop while streaming; without it a long generation or chained tool rounds can only be waited out. Stop goes through AbortController and keeps the deltas already received. Feedback trio: press scale (active:scale), breathing halo while streaming (ping), and a spinning 'stopping' state after click since abort takes effect with a delay (e.g. a running tool); the spinner makes 'accepted' visible on the button. */}
@@ -1590,7 +1596,7 @@ export function ChatPage() {
           <div className="text-foreground text-[26px] font-semibold">{t('chat.heroTitle')}</div>
         </div>
         {/* Entries sit above the input on the right (half the outer rhythm as spacing to group them), aligned to the input width. 'Compare' opens the compare composer straight away -- the toggle previously lived only on the in-conversation header, so the hero had no direct compare entry and starting a comparison meant entering a past conversation first. 'History' appears once there is history; with neither, the home page stays a single clean input. */}
-        <div className="flex w-full max-w-[720px] flex-col items-center gap-3">
+        <div className="flex w-full max-w-[800px] flex-col items-center gap-3">
           {(features.chatCompare || chats.length > 0) && (
             <div className="flex w-full justify-end gap-1.5">
               {features.chatCompare && (

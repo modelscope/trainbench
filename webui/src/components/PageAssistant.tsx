@@ -187,10 +187,10 @@ export function PageAssistant({
           msToken ? listMsModels({ apiKey: msToken }).catch(() => null) : Promise.resolve(null),
         ]);
         setMsModelIds(new Set((ms?.models ?? []).map((m) => m.model)));
-        /* Dedup-merge manually added MS inference entries with the popularity list (overlaps shown once) */
+        /* Dedup-merge manually added MS inference entries with the popularity list (a same-name manual entry replaces the official one) */
         const merged = mergeMsModels(ms, configs);
-        setModelConfigs(merged);
-        setModel((prev) => (prev && merged.some((c) => c.id === prev && c.alive !== false)) ? prev : ms?.default || merged.find((c) => c.alive !== false)?.id || '');
+        setModelConfigs(merged.models);
+        setModel((prev) => (prev && merged.models.some((c) => c.id === prev && c.alive !== false)) ? prev : merged.default || merged.models.find((c) => c.alive !== false)?.id || '');
       } catch {
         /* Model list unreachable: the selector shows no available models and sending is blocked */
       }
@@ -713,8 +713,8 @@ export function PageAssistant({
       models: [model],
       ...(images.length ? { images } : {}),
       system: fields
-        ? [replyLanguageSystem(locale), system, CONFIG_ASSISTANT_GUIDE, ...(skillsSystem ? [skillsSystem] : [])]
-        : [replyLanguageSystem(locale), system],
+        ? [replyLanguageSystem(locale), system, CONFIG_ASSISTANT_GUIDE, ...(skillsSystem ? [skillsSystem] : []), replyLanguageSystem(locale)]
+        : [replyLanguageSystem(locale), system, replyLanguageSystem(locale)],
       /* Config pages do not mount read_swift_source: form filling needs no source arbitration, and mounting it invites long source-digging turns */
       tools: fields
         ? ['read_skill', 'search_models', 'env_info', ...(toolNames ?? [])]

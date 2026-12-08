@@ -280,6 +280,13 @@
 
   body {
     @apply bg-background text-foreground font-sans antialiased;
+    /*
+     * 长词断行保险：英文界面下模型名/路径/URL 这类无空格长串比中文宽得多，
+     * 放不下时在这里断词折行，而不是把 flex/grid 里 min-width:auto 的文本
+     * 撑出卡片右缘。只在单词超出容器时才生效，正常中英排版零影响；
+     * white-space: pre 的代码块不受此属性影响，各滚动容器行为不变。
+     */
+    overflow-wrap: break-word;
   }
 
   /* Tabular numbers avoid width jitter when metrics update. */

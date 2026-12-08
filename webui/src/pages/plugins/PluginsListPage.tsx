@@ -108,7 +108,9 @@ export function PluginsListPage() {
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <span className="inline-flex cursor-not-allowed">
-                        <Button variant="ghost" size="icon" className="size-8" disabled>
+                        {/* pointer-events-none：disabled 按钮不派发鼠标事件会让外层
+                            tooltip 失去触发源，把 hit-test 让给外层 span 才弹得出提示 */}
+                        <Button variant="ghost" size="icon" className="size-8 pointer-events-none" disabled>
                           <Pencil size={14} />
                         </Button>
                       </span>
@@ -121,7 +123,7 @@ export function PluginsListPage() {
                         <Button
                           variant="ghost"
                           size="icon"
-                          className="text-destructive hover:text-destructive size-8"
+                          className="text-destructive hover:text-destructive size-8 pointer-events-none"
                           disabled
                           aria-label={t('common.delete')}
                         >

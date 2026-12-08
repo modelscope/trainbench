@@ -42,12 +42,33 @@ export function WorkflowListPage() {
   const [picking, setPicking] = useState(false);
   const [creating, setCreating] = useState(false);
 
+  /*
+   * 一次性拉取会让 session 状态停在打开页面的那一刻：编排的暂停/释放都不在
+   * 本页操作，停留期间会话状态怎么变这里都不跟——回来看到的还是旧按钮
+   * （灰的点不了、该消失的没消失）。会话状态是内存态且随时在变，低频轮询
+   * 让列表自动跟随；错误只在首次加载时弹（轮询期失败静默，下个周期自愈），
+   * 免得网络抖动时 toast 刷屏。
+   */
+  const everLoadedRef = useRef(false);
   useEffect(() => {
     let alive = true;
-    listFlows()
-      .then((rows) => { if (alive) setFlows(rows); })
-      .catch((error) => { if (alive) { toast.error(String(error)); setFlows([]); } });
-    return () => { alive = false; };
+    const load = () => {
+      listFlows()
+        .then((rows) => {
+          if (!alive) return;
+          everLoadedRef.current = true;
+          setFlows(rows);
+        })
+        .catch((error) => {
+          if (alive && !everLoadedRef.current) {
+            toast.error(String(error));
+            setFlows([]);
+          }
+        });
+    };
+    load();
+    const timer = setInterval(load, 4000);
+    return () => { alive = false; clearInterval(timer); };
   }, []);
 
   /** Create a new experiment from a scaffold card (or blank) and enter the editor directly */
@@ -135,13 +156,25 @@ export function WorkflowListPage() {
       .catch((error) => toast.error(String(error)));
   };
 
-  /* Release an experiment's resident session: terminate the data source, close the model and sampler, return GPU memory. Running experiments cannot be released directly (stop the run first), same semantics as the editor. */
+  /* Release an experiment's resident session: terminate the data source, close the model and sampler, return GPU memory. Running experiments cannot be released directly (stop the run first), same semantics as the editor.
+   * The release API only acknowledges the request (it returns state=releasing immediately): engine shutdown to process exit takes seconds in practice, so an immediate reload still sees the session alive and the button unchanged -- users would think the click did nothing. After acknowledgment, poll briefly until the session disappears from the list (15s cap), with the button greyed out meanwhile (releasing is inside inFlight). */
   const release = async (flow: FlowSummary) => {
     if (!flow.session) return;
     try {
       await releaseWorkflowSession(flow.session.id);
       toast.success(t('wf.releasedToast'));
-      reload();
+      reload(); /* 立即拉一帧：按钮变灰（releasing）给「已在释放」的反馈 */
+      const pollRelease = (left: number) => {
+        listFlows()
+          .then((rows) => {
+            setFlows(rows);
+            if (rows.some((f) => f.id === flow.id && f.session) && left > 0) {
+              setTimeout(() => pollRelease(left - 1), 1000);
+            }
+          })
+          .catch(() => {});
+      };
+      setTimeout(() => pollRelease(15), 1500);
     } catch (error) {
       toast.error(String(error));
     }
@@ -235,7 +268,10 @@ export function WorkflowListPage() {
                     </AlertDialogContent>
                   </AlertDialog>
                 </div>
-                <div className="flex items-center gap-2">
+                {/* flex-wrap：三列网格下卡片内容区只有约 250px，英文 "Open" +
+                    "Release resources" 两个按钮（基类 shrink-0 + nowrap）放不下
+                    时整行戳出卡片右缘——放不下折行而不是溢出 */}
+                <div className="flex flex-wrap items-center gap-2">
                   <Button asChild variant="outline" size="sm" className="w-fit">
                     <Link to={`/workflow/${flow.id}/edit`}>
                       <Pencil className="h-3.5 w-3.5" /> {t('wf.openFlow')}
@@ -243,15 +279,35 @@ export function WorkflowListPage() {
                   </Button>
                   {flow.session && (
                     <Hint title={t(inFlight(flow.session.state) ? 'wf.flowReleaseBusy' : 'wf.flowOccupied')}>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="w-fit"
-                        disabled={inFlight(flow.session.state)}
-                        onClick={() => void release(flow)}
+                      {/* 置灰语义是「运行中暂不能释放（先停止本次运行）」，不是没资源：
+                          服务端只对活着的常驻会话附加 session，按钮出现即有资源被占。
+                          disabled 按钮不派发鼠标事件，radix 提示挂它身上弹不出来——
+                          置灰时给按钮 pointer-events-none，把 hit-test 目标让给外层
+                          span，灰态 hover 也能看到解释；可点态绝不加（否则点不了）。 */}
+                      <span
+                        className={
+                          'inline-flex' + (inFlight(flow.session.state) ? ' cursor-not-allowed' : '')
+                        }
+                        onClick={
+                          /* 置灰时点击不弹提示等于「点了没反应」：pointer-events-none
+                             让 click 落到本 span，顺手给一句解释性反馈 */
+                          inFlight(flow.session.state)
+                            ? () => toast.info(t('wf.flowReleaseBusy'))
+                            : undefined
+                        }
                       >
-                        <PowerOff className="h-3.5 w-3.5" /> {t('wf.releaseFlow')}
-                      </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className={
+                            'w-fit' + (inFlight(flow.session.state) ? ' pointer-events-none' : '')
+                          }
+                          disabled={inFlight(flow.session.state)}
+                          onClick={() => void release(flow)}
+                        >
+                          <PowerOff className="h-3.5 w-3.5" /> {t('wf.releaseFlow')}
+                        </Button>
+                      </span>
                     </Hint>
                   )}
                 </div>

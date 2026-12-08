@@ -15,10 +15,44 @@ import {
   Dialog, DialogContent, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog';
 
-/** Bounded preview of node outputs: the preview command is the only place that materializes heavy payload references (run_end carries zero outputs).
- * Drill-down: node -> lane list -> single lane page (offset/limit); lanes with a history array render a line chart before the raw JSON. */
+/** Bounded preview of node outputs: the preview command is the only place that materializes heavy payload references (run_end carries zero outputs), so this is the source of truth for "view output".
+ * Drill-down: node -> lane list (total + header sample) -> single lane page (offset/limit); paged values and scalars carry copy buttons. Lanes with a history array (train_step metrics, score rewards) render a line chart before the raw JSON.
+ * Lane buttons show i18n short labels keyed by output port key: server keys like 'artifact' never reach the panel; the registry's long role text stays in the hover title, and new ports without a mapping fall back to role/key. The first lane auto-expands -- each preview page is bounded (limit 20), so opening a node must show content, not a row of buttons. Single-channel nodes skip the button entirely: nothing to switch, it would be a dead label; multi-channel nodes keep it for switching. */
 
 const PAGE_LIMIT = 20;
+
+/** Lane button short labels: i18n (bilingual) keyed by output port key; the registry's Chinese role stays as hover reference only. Ports added by future components without a mapping fall back to role/key -- no need to add mappings first. */
+const LANE_LABELS: Record<string, MessageKey> = {
+  answers: 'wf.laneAnswers',
+  artifact: 'wf.laneArtifact',
+  batch: 'wf.laneBatch',
+  data: 'wf.laneData',
+  endpoint: 'wf.laneEndpoint',
+  env: 'wf.laneEnv',
+  features: 'wf.laneFeatures',
+  kl_features: 'wf.laneKlFeatures',
+  label: 'wf.laneLabel',
+  loss: 'wf.laneLoss',
+  metric: 'wf.laneMetric',
+  metrics: 'wf.laneMetrics',
+  model: 'wf.laneModel',
+  out: 'wf.laneOut',
+  predictions: 'wf.lanePredictions',
+  questions: 'wf.laneQuestions',
+  rollout: 'wf.laneRollout',
+  rule: 'wf.laneRule',
+  sampler: 'wf.laneSampler',
+  score: 'wf.laneScore',
+  scorer: 'wf.laneScorer',
+  signals: 'wf.laneSignals',
+  source: 'wf.laneSource',
+  step: 'wf.laneStep',
+  sync: 'wf.laneSync',
+  then: 'wf.laneThen',
+  tools: 'wf.laneTools',
+  trajectory: 'wf.laneTrajectory',
+  z_kl: 'wf.laneZKl',
+};
 
 /** Line chart series colors: same brightness band as the node palette, cycles after four */
 const SERIES_COLORS = ['#38BDF8', '#F472B6', '#34D399', '#FBBF24'];
@@ -196,7 +230,7 @@ export function OutputPreview({
 }: {
   sessionId: string;
   nodeId: string;
-  /** Preview body: lane buttons use the output port role to explain keys like 'artifact' */
+  /** Node body: lane buttons use it for the output port role as hover reference and fallback label */
   node: GraphNode;
   /** When set, render an 'open large window' button instead of the inline preview body */
   onPopup?: () => void;
@@ -330,13 +364,14 @@ export function OutputPreview({
                summarizes as null -- show the bare name instead of crashing on .total. */
             const summary = overview.lanes![key];
             const total = typeof summary?.total === 'number' ? summary.total : null;
-            /* Lane buttons show the output port role (server keys like 'artifact' mean nothing to users); the key leaves the UI and stays in the hover title. Lanes without a role fall back to the key. */
+            /* Lane buttons show i18n short labels keyed by port key (bilingual, no longer the registry's Chinese role); the long role text stays in the hover title. Ports without a mapping fall back to role or key. */
             const role = nodeDefOf(node)?.outputs.find((p) => p.key === key)?.role;
+            const laneLabel = LANE_LABELS[key] ? t(LANE_LABELS[key]) : (role || key);
             return (
               <button
                 key={key}
                 type="button"
-                title={role ? `${key}: ${portRoleOf(role)}` : undefined}
+                title={role ? t('wf.portRole', { port: key, role }) : undefined}
                 onClick={() => selectLane(key)}
                 className={cn(
                   'rounded-md border px-2 py-1 text-left transition-colors',
@@ -346,7 +381,7 @@ export function OutputPreview({
                 )}
               >
                 <span className="flex items-baseline gap-1 text-[11.5px]">
-                  {(role && portRoleOf(role)) || key}
+                  {laneLabel}
                   {total !== null && <span className="tabular opacity-70">×{total}</span>}
                 </span>
               </button>

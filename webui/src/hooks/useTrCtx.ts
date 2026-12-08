@@ -21,7 +21,10 @@ export function useTrCtx(): PanelTrCtx | null {
           msToken ? listMsModels({ apiKey: msToken }).catch(() => null) : Promise.resolve(null),
         ]);
         setMsModelIds(new Set((ms?.models ?? []).map((m) => m.model)));
-        setTrModel(settings.aiModel || ms?.default || configs[0]?.id || '');
+        /* 回落序登记模型优先：MS 榜单 default 只是热度推荐，榜首在推理网关
+         * 可能没有 provider（实测 Kimi-K3.1-Pro 报 no provider supported）——
+         * 落到它会让整个翻译面静默失效（批量请求全 4xx，调用方原文回落） */
+        setTrModel(settings.aiModel || configs[0]?.id || ms?.default || '');
       } catch {
         /* Model list unreachable: no translation context, show raw text */
       }

@@ -901,9 +901,9 @@ export function ChatPage() {
         ]);
         if (ms) setMsModelIds(new Set(ms.models.map((m) => m.model)));
         const merged = mergeMsModels(ms, configs);
-        setModelConfigs(merged);
-        const available = merged.filter((c) => c.alive !== false);
-        setSingle((prev) => prev || ms?.default || available[0]?.id || '');
+        setModelConfigs(merged.models);
+        const available = merged.models.filter((c) => c.alive !== false);
+        setSingle((prev) => prev || merged.default || available[0]?.id || '');
         setModels((prev) => (prev.length ? prev : available.slice(0, 2).map((c) => c.id)));
       } catch (e) {
         toast.error(String(e));

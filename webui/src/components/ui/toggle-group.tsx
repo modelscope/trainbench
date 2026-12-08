@@ -37,8 +37,14 @@ function ToggleGroup({
       data-size={size}
       data-spacing={spacing}
       style={{ "--gap": spacing } as React.CSSProperties}
+      /*
+       * flex-wrap 是分段条的「自适应」底线：w-fit 的宽度本来就是
+       * min(内容总宽, 可用宽)，窄容器放不下时靠折行消化而不是戳出
+       * 卡片右缘。item 仍 shrink-0——分段名是操作入口，宁可折行
+       * 也不压扁截断；宽容器放得下时永远单行，视觉与之前一致。
+       */
       className={cn(
-        "group/toggle-group flex w-fit items-center gap-[--spacing(var(--gap))] rounded-md data-[spacing=default]:data-[variant=outline]:shadow-xs",
+        "group/toggle-group flex w-fit flex-wrap items-center gap-[--spacing(var(--gap))] rounded-md data-[spacing=default]:data-[variant=outline]:shadow-xs",
         className
       )}
       {...props}

@@ -86,14 +86,16 @@ export async function listMsModels(opts: { apiKey?: string | null } = {}): Promi
 /** MS inference service base (used to decide ownership of default-list entries and manually added entries) */
 const MS_INFERENCE_URL = 'https://api-inference.modelscope.cn/v1';
 
-/** Merge the default list with models.json entries for the dropdown: MS popular entries first; MS inference entries manually added on the model config page (baseUrl pointing to api-inference) are deduped against popular entries by remote model name: overlaps keep the popular entry once, non-overlaps follow as usual (3+n). */
-export function mergeMsModels(ms: MsDefaultModels | null, configs: ModelConfig[]): ModelConfig[] {
+/** Merge the default list with models.json entries for the dropdown: MS inference entries (host=api-inference) first; a manually added same-source entry whose remote model name collides with a popular entry replaces it -- the user's custom name/notes survive and each model shows once; non-overlaps follow as usual (3+n). The return value also carries the mapped default: when the official default points at a model replaced by a manual entry, the manual entry's id is emitted instead, so the default selection never dangles on a name absent from the dropdown. */
+export function mergeMsModels(
+  ms: MsDefaultModels | null,
+  configs: ModelConfig[],
+): { models: ModelConfig[]; default: string } {
   const msConfigs: ModelConfig[] = (ms?.models ?? []).map((m) => ({
     id: m.model,
     baseUrl: MS_INFERENCE_URL,
     model: m.model,
   }));
-  const hot = new Set(msConfigs.map((c) => c.model));
   const isMsInference = (c: ModelConfig) => {
     try {
       return new URL(c.baseUrl).host === 'api-inference.modelscope.cn';
@@ -101,8 +103,15 @@ export function mergeMsModels(ms: MsDefaultModels | null, configs: ModelConfig[]
       return false;
     }
   };
-  const deduped = configs.filter((c) => !(isMsInference(c) && hot.has(c.model)));
-  return [...msConfigs, ...deduped];
+  const manualByModel = new Map(configs.filter(isMsInference).map((c) => [c.model, c]));
+  /* Front section: walk popular entries one by one -- a same-name manual entry replaces the official one */
+  const front = msConfigs.map((hot) => manualByModel.get(hot.model) ?? hot);
+  /* default mapping: when a manual entry with the same remote model name as the official default exists, the selection follows the manual id */
+  const dManual = ms?.default ? configs.find((c) => isMsInference(c) && c.model === ms.default) : undefined;
+  /* Back section: manual entries already consumed by a replacement do not appear again; the rest stay as-is (non-same-source entries unaffected) */
+  const used = new Set(front.map((c) => c.model));
+  const rest = configs.filter((c) => !(isMsInference(c) && used.has(c.model)));
+  return { models: [...front, ...rest], default: dManual ? dManual.id : ms?.default ?? '' };
 }
 
 /** Splits chain-of-thought out of the content stream (Qwen3-style thinking models). Stream shape is think -> think-end -> content: the open tag is usually implicit from the prompt and not visible in deltas, while the closing tag always precedes content, so content starts in "thinking" mode and switches on the closing tag (or an explicit open tag); tags themselves are swallowed. Tags may straddle SSE chunks, so a trailing partial tag is held until the next chunk. Non-thinking models have no tags, so their whole content lands in the think bucket until finish() moves it back. If the server already emits a separate reasoning_content delta field, content passes through untouched. */

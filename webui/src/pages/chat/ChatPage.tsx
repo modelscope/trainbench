@@ -37,7 +37,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { contentHeight } from '@/layout/metrics';
 import { MODULES } from '@/theme/modules';
 import { features } from '@/config/features';
-import { deleteChat, pushChat, useChats, type ChatMeta } from '@/store/chats';
+import { deleteChat, pushChat, setChatMode, useChats, type ChatMeta } from '@/store/chats';
 import { pushRecent, removeRecent } from '@/store/recent';
 import { listModels, listMsModels, mergeMsModels, type ChatMessage, type ModelConfig, type ToolCall } from '@/api/models';
 import { RESEARCH_GUIDANCE, WEB_SEARCH_SYSTEM, WORKBENCH_GUIDE } from '@/agent/builtin';
@@ -790,6 +790,10 @@ export function ChatPage() {
 
   /* Restore the conversation's primary column: keep the selected bucket if it has messages (manual switches and model-change moves are respected); otherwise select the bucket with the most messages. On refresh the convParam effect runs before the fetch (turns still empty), so the restore is redone by pullServerTurns once the server buckets arrive; otherwise single mode would stay on the default model and show an empty column while the messages sit in another model's bucket */
   const restoreBucketModel = (conv: string, buckets: Record<string, ChatMessage[]>) => {
+    /* Reopen the chat in its last used layout: compare chats come back as multi-column with the recorded combination (a re-pick had replaced it), single chats come back single even if the visit ended mid-compare. Runs before the early return: the bucket check below only picks which single column to show */
+    const meta = chats.find((c) => c.id === conv);
+    setCompare(meta?.mode === 'compare');
+    if (meta?.mode === 'compare' && meta.models?.length) setModels(meta.models);
     if ((buckets[single] ?? []).length) return;
     let best = '';
     let bestLen = 0;
@@ -1154,6 +1158,8 @@ export function ChatPage() {
         : text
       : t('chat.imageTitle', { n: attachments.length });
     pushChat(conv, title);
+    /* A compare first-send opens a compare chat: record the mode + combination so reopening restores the columns (a later re-pick replaces them) */
+    if (compare) setChatMode(conv, 'compare', models);
     setStarted(true);
     /* Synthesized messages do not clear the user's draft and attachments (they stay in the composer for the next normal send) */
     if (!preset) {
@@ -1583,18 +1589,33 @@ export function ChatPage() {
           </div>
           <div className="text-foreground text-[26px] font-semibold">{t('chat.heroTitle')}</div>
         </div>
-        {/* The history entry sits above the input on the right (half the outer rhythm as spacing to group them), aligned to the input width. No placeholder without history; the home page stays a single clean input. */}
+        {/* Entries sit above the input on the right (half the outer rhythm as spacing to group them), aligned to the input width. 'Compare' opens the compare composer straight away -- the toggle previously lived only on the in-conversation header, so the hero had no direct compare entry and starting a comparison meant entering a past conversation first. 'History' appears once there is history; with neither, the home page stays a single clean input. */}
         <div className="flex w-full max-w-[720px] flex-col items-center gap-3">
-          {chats.length > 0 && (
-            <div className="flex w-full justify-end">
-              <Button
-                variant="ghost"
-                size="sm"
-                className="text-muted-foreground hover:text-foreground h-7 gap-1.5 px-2.5 text-xs font-normal"
-                onClick={() => setStarted(true)}
-              >
-                <History size={13} /> {t('chat.history')}
-              </Button>
+          {(features.chatCompare || chats.length > 0) && (
+            <div className="flex w-full justify-end gap-1.5">
+              {features.chatCompare && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-muted-foreground hover:text-foreground h-7 gap-1.5 px-2.5 text-xs font-normal"
+                  onClick={() => {
+                    setCompare(true);
+                    setStarted(true);
+                  }}
+                >
+                  <Columns2 size={13} /> {t('chat.compare')}
+                </Button>
+              )}
+              {chats.length > 0 && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-muted-foreground hover:text-foreground h-7 gap-1.5 px-2.5 text-xs font-normal"
+                  onClick={() => setStarted(true)}
+                >
+                  <History size={13} /> {t('chat.history')}
+                </Button>
+              )}
             </div>
           )}
           <Composer big state={composer} />
@@ -1642,7 +1663,12 @@ export function ChatPage() {
           features.chatCompare ? (
             <SegmentedControl
               value={compare ? 'compare' : 'single'}
-              onChange={(v) => setCompare(v === 'compare')}
+              onChange={(v) => {
+                const next = v === 'compare';
+                setCompare(next);
+                /* The chat remembers the last used layout: flipping the toggle rewrites the record (back to single keeps the combination for a later flip) */
+                if (activeConv) setChatMode(activeConv, next ? 'compare' : 'single', next ? models : undefined);
+              }}
               options={[
                 { value: 'single', label: t('chat.single') },
                 {
@@ -1680,7 +1706,18 @@ export function ChatPage() {
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <span className="text-muted-foreground text-[13px]">{t('chat.compareModels')}</span>
                 {/* Checkboxes rather than a multiple dropdown: with only 5 options, ticking is fewer steps. max=3 is a layout limit; more columns make each too narrow to read a full answer. */}
-                <ModelPicker groups={modelGroups} values={models} onValuesChange={setModels} max={3} disabled={streaming} className="w-72" />
+                <ModelPicker
+                  groups={modelGroups}
+                  values={models}
+                  onValuesChange={(vals) => {
+                    setModels(vals);
+                    /* Re-picking replaces the recorded combination right away, so the chat reopens with the new columns even if the send never happens */
+                    if (activeConv) setChatMode(activeConv, 'compare', vals);
+                  }}
+                  max={3}
+                  disabled={streaming}
+                  className="w-72"
+                />
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Badge variant="outline" className="cursor-help">

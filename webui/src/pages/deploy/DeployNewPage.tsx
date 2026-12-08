@@ -6,7 +6,8 @@ import { Info, Rocket } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfigFormShell } from '@/components/ConfigFormShell';
 import { EMPTY_GPU_SELECTION, GpuPicker, type GpuSelection } from '@/components/GpuPicker';
-import { SearchSelect, TagInput, type SearchOption } from '@/components/SearchSelect';
+import { TagInput, type SearchOption } from '@/components/SearchSelect';
+import { ModelPicker, sourceModelGroups } from '@/components/ModelPicker';
 import type { ConfigField } from '@/components/PageAssistant';
 import { Field, FieldStack, NumberInput, SegmentedControl } from '@/components/FormField';
 import { Button } from '@/components/ui/button';
@@ -51,10 +52,10 @@ export function DeployNewPage() {
   /* Local training checkpoints: path -> entry (selecting one also fills model/adapters) */
   const [ckptMap, setCkptMap] = useState<Record<string, CkptEntry>>({});
   /* Display name of the selected checkpoint ('base:checkpoint'): the model field holds only the base name, so with several checkpoints on the same base the value alone cannot tell which one is selected; SearchSelect's display override text is supplied from here. Empty when no checkpoint is selected = show the value as is */
-  const [pickedCkpt, setPickedCkpt] = useState('');
+  const [pickedCkpt, setPickedCkpt] = useState<CkptEntry | null>(null);
   const [pluginOptions, setPluginOptions] = useState<SearchOption[]>([]);
 
-  /* Model selection entry (shared by the form and the 'will run' preview): a single model input that transparently routes local training checkpoints: a full checkpoint fills the path into model directly; a LoRA checkpoint resolves its training base into model via lineage.json and writes the checkpoint path into adapters (no input field, visible only in the command preview). Changing model afterwards does not clear adapters */
+  /* 选择 checkpoint 自动联动基座与 adapter；换成其他基座时解除自动绑定。 */
   const pickModel = (v: string) => {
     const hit = ckptPick(ckptMap, v);
     const next = hit ? hit.model : v;
@@ -62,10 +63,11 @@ export function DeployNewPage() {
     /* In auto-follow mode the deployment name is the model path tail (same formula as the backend); a manually entered name is kept */
     if (servedNameAuto.current) setServedName(next.split('/').pop() || '');
     if (hit) {
-      setPickedCkpt(ckptOption(ckptMap[v]).label ?? '');
-      if (hit.adapters) setAdapters([hit.adapters]);
+      setPickedCkpt(ckptMap[v]);
+      setAdapters(hit.adapters ? [hit.adapters] : []);
     } else {
-      setPickedCkpt('');
+      if (pickedCkpt && next !== model) setAdapters([]);
+      setPickedCkpt(null);
     }
   };
 
@@ -85,13 +87,11 @@ export function DeployNewPage() {
       });
   }, []);
 
-  /* Two parameterized entries: ?from=<deployment task id> prefills that deployment's parameters as a template ('new from this'; port stays 0 so the new task picks its own and does not contend with the template); ?model=<path> is the artifact directory brought by the export detail page's 'Deploy' action and only prefills the model field. A missing task (the in-memory table is cleared by a TrainBench restart) silently falls back to a plain new deployment */
+  /* Two parameterized entries: ?from=<deployment task id> prefills that deployment's parameters as a template ('new from this'; port stays 0 so the new task picks its own and does not contend with the template); ?model=<path> is the artifact directory brought by the train/export detail pages' Deploy action (resolved below, once the ckpt catalog is in). A missing task (the in-memory table is cleared by a TrainBench restart) silently falls back to a plain new deployment */
   useEffect(() => {
     const from = searchParams.get('from');
-    const presetModel = searchParams.get('model');
     /* AI prefill and URL params are mutually exclusive: with a prefill, URL presets are not applied */
     if (prefill) return;
-    if (presetModel) setModel(presetModel);
     if (!from) return;
     listDeploys()
       .then((tasks) => {
@@ -118,6 +118,22 @@ export function DeployNewPage() {
         /* Backend unreachable: keep the form empty */
       });
   }, [searchParams]);
+
+  /* Artifact entry: ?model=<checkpoint path>. The ckpt catalog loads asynchronously, so this re-runs when it arrives to resolve a LoRA checkpoint into its base model plus adapter. ?compare=1 names the adapter after the checkpoint instead of letting the backend hand it the served name, so the deployment routes both the base and the adapter and the chat page can compare them side by side. */
+  useEffect(() => {
+    const preset = searchParams.get('model');
+    if (!preset || prefill || searchParams.get('from')) return;
+    const hit = ckptPick(ckptMap, preset);
+    const next = hit ? hit.model : preset;
+    setModel(next);
+    if (servedNameAuto.current) setServedName(next.split('/').pop() || '');
+    if (!hit) return;
+    setPickedCkpt(ckptMap[preset]);
+    if (!hit.adapters) return;
+    const named = searchParams.get('compare') ? `${ckptMap[preset].name || 'finetuned'}=${hit.adapters}` : hit.adapters;
+    setAdapters([named]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams, ckptMap]);
 
   /* Prefill from the home-page AI create tool: read on mount (reading clears it); missing fields are silently ignored. The two card-selection forms are mutually exclusive: a card id list (local) or a card count (cluster); the id list wins */
   useEffect(() => {
@@ -228,7 +244,7 @@ export function DeployNewPage() {
         path: `/deploy/${id}/overview`,
       });
       toast.success(t('dp.started'));
-      navigate('/deploy');
+      navigate('/deploy/history');
     } catch (e) {
       toast.error(String(e));
     } finally {
@@ -272,6 +288,7 @@ export function DeployNewPage() {
   return (
     <ConfigFormShell
       module={MODULES.deploy}
+      hideBack
       title={t('dp.newDeploy')}
       desc={t('dp.desc')}
       preview={preview}
@@ -304,15 +321,7 @@ export function DeployNewPage() {
           content: (
             <FieldStack>
               <Field label={t('dp.modelLabel')} hint={t('dp.modelHint')}>
-                <SearchSelect
-                  value={model}
-                  onChange={pickModel}
-                  options={modelOptions}
-                  placeholder="Qwen/Qwen3-8B"
-                  display={pickedCkpt || undefined}
-                  /* The registry has thousands of entries: no full list on empty input; search results are shown after typing (same as the training page) */
-                  searchOnly
-                />
+                <ModelPicker value={pickedCkpt?.path ?? model} onChange={pickModel} groups={sourceModelGroups(modelOptions)} display={pickedCkpt ? ckptOption(pickedCkpt).label : undefined} allowCustom />
               </Field>
               <Field label={t('dp.servedName')} hint={t('dp.servedNameHint')}>
                 <Input

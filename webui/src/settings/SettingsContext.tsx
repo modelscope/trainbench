@@ -58,7 +58,8 @@ export interface Settings {
   hub: HubMode;
 }
 
-const DEFAULTS: Settings = {
+/** Factory defaults: the preferences page "chat params" group's reset button is driven from this single source */
+export const DEFAULTS: Settings = {
   tipsEnabled: true,
   showHeroCases: true,
   locale: 'zh',

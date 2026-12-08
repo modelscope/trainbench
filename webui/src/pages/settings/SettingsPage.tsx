@@ -16,7 +16,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { TIPS } from '@/config/tips';
 import { CUSTOM_PROVIDER, MODEL_PROVIDERS, findProvider, modelsEndpoint } from '@/config/modelProviders';
 import { apiBase } from '@/api/base';
-import { useSettings, CONTEXT_LENGTHS, type ContextLength } from '@/settings/SettingsContext';
+import { useSettings, CONTEXT_LENGTHS, DEFAULTS, type ContextLength } from '@/settings/SettingsContext';
 import { LOCALES, useT } from '@/i18n';
 import { clearSearchKey, getSearchConfig, saveSearchKey } from '@/api/search';
 import { addDataRoot, listDataRoots, removeDataRoot } from '@/api/dataRoots';
@@ -794,7 +794,23 @@ export function SettingsPage() {
         </Group>
 
         {/* Chat params: sent with every chat request from every chat surface (home page, page assistants). The context budget drives the rolling summary and the in-turn truncation of old tool results */}
-        <Group icon={<SlidersHorizontal size={13} />} title={t('settings.chatDefaults')} desc={t('settings.chatDefaultsDesc')}>
+        <Group
+          icon={<SlidersHorizontal size={13} />}
+          title={t('settings.chatDefaults')}
+          desc={t('settings.chatDefaultsDesc')}
+          extra={
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                update('chatDefaults', { ...DEFAULTS.chatDefaults });
+                toast.success(t('settings.resetDone'));
+              }}
+            >
+              <Undo2 /> {t('settings.chatDefaultsReset')}
+            </Button>
+          }
+        >
           <Row label={t('settings.temperature')} hint={t('settings.temperatureHint')}>
             <NumberInput
               value={settings.chatDefaults.temperature}

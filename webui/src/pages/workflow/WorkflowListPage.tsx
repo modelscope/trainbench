@@ -42,12 +42,33 @@ export function WorkflowListPage() {
   const [picking, setPicking] = useState(false);
   const [creating, setCreating] = useState(false);
 
+  /*
+   * A one-shot fetch leaves the session state frozen at page-open time: pausing/releasing happen elsewhere and
+   * nothing on this page follows changes while you stay -- you come back to stale buttons (grey ones that
+   * cannot click, entries that should have vanished). Session state is in-memory and always moving;
+   * low-frequency polling keeps the list current. Errors toast only on the first load (poll failures stay
+   * silent and self-heal on the next cycle), so jitter never spams toasts.
+   */
+  const everLoadedRef = useRef(false);
   useEffect(() => {
     let alive = true;
-    listFlows()
-      .then((rows) => { if (alive) setFlows(rows); })
-      .catch((error) => { if (alive) { toast.error(String(error)); setFlows([]); } });
-    return () => { alive = false; };
+    const load = () => {
+      listFlows()
+        .then((rows) => {
+          if (!alive) return;
+          everLoadedRef.current = true;
+          setFlows(rows);
+        })
+        .catch((error) => {
+          if (alive && !everLoadedRef.current) {
+            toast.error(String(error));
+            setFlows([]);
+          }
+        });
+    };
+    load();
+    const timer = setInterval(load, 4000);
+    return () => { alive = false; clearInterval(timer); };
   }, []);
 
   /** Create a new experiment from a scaffold card (or blank) and enter the editor directly */
@@ -135,13 +156,25 @@ export function WorkflowListPage() {
       .catch((error) => toast.error(String(error)));
   };
 
-  /* Release an experiment's resident session: terminate the data source, close the model and sampler, return GPU memory. Running experiments cannot be released directly (stop the run first), same semantics as the editor. */
+  /* Release an experiment's resident session: terminate the data source, close the model and sampler, return GPU memory. Running experiments cannot be released directly (stop the run first), same semantics as the editor.
+   * The release API only acknowledges the request (it returns state=releasing immediately): engine shutdown to process exit takes seconds in practice, so an immediate reload still sees the session alive and the button unchanged -- users would think the click did nothing. After acknowledgment, poll briefly until the session disappears from the list (15s cap), with the button greyed out meanwhile (releasing is inside inFlight). */
   const release = async (flow: FlowSummary) => {
     if (!flow.session) return;
     try {
       await releaseWorkflowSession(flow.session.id);
       toast.success(t('wf.releasedToast'));
-      reload();
+      reload(); /* Pull one frame right away: the button greys (releasing) as the "already releasing" feedback */
+      const pollRelease = (left: number) => {
+        listFlows()
+          .then((rows) => {
+            setFlows(rows);
+            if (rows.some((f) => f.id === flow.id && f.session) && left > 0) {
+              setTimeout(() => pollRelease(left - 1), 1000);
+            }
+          })
+          .catch(() => {});
+      };
+      setTimeout(() => pollRelease(15), 1500);
     } catch (error) {
       toast.error(String(error));
     }
@@ -235,7 +268,10 @@ export function WorkflowListPage() {
                     </AlertDialogContent>
                   </AlertDialog>
                 </div>
-                <div className="flex items-center gap-2">
+                {/* flex-wrap: in the three-column grid the card content area is only ~250px wide, and the
+                    English "Open" + "Release resources" buttons (base shrink-0 + nowrap) poke the whole row
+                    past the card edge when they do not fit -- wrap when out of room instead of overflowing */}
+                <div className="flex flex-wrap items-center gap-2">
                   <Button asChild variant="outline" size="sm" className="w-fit">
                     <Link to={`/workflow/${flow.id}/edit`}>
                       <Pencil className="h-3.5 w-3.5" /> {t('wf.openFlow')}
@@ -243,15 +279,35 @@ export function WorkflowListPage() {
                   </Button>
                   {flow.session && (
                     <Hint title={t(inFlight(flow.session.state) ? 'wf.flowReleaseBusy' : 'wf.flowOccupied')}>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="w-fit"
-                        disabled={inFlight(flow.session.state)}
-                        onClick={() => void release(flow)}
+                      {/* Grey means "running, cannot release yet (stop this run first)", not "no resources":
+                          the server attaches a session only to live resident sessions, so a button present means
+                          resources are held. Disabled buttons do not dispatch mouse events, so a radix tooltip on
+                          them never pops -- while greyed, give the button pointer-events-none to hand the hit-test
+                          target to the outer span so hover explains; never on the clickable state (clicks die). */}
+                      <span
+                        className={
+                          'inline-flex' + (inFlight(flow.session.state) ? ' cursor-not-allowed' : '')
+                        }
+                        onClick={
+                          /* While greyed, a click without a toast reads as "nothing happened":
+                             pointer-events-none lands the click on this span, so give one explanatory feedback */
+                          inFlight(flow.session.state)
+                            ? () => toast.info(t('wf.flowReleaseBusy'))
+                            : undefined
+                        }
                       >
-                        <PowerOff className="h-3.5 w-3.5" /> {t('wf.releaseFlow')}
-                      </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className={
+                            'w-fit' + (inFlight(flow.session.state) ? ' pointer-events-none' : '')
+                          }
+                          disabled={inFlight(flow.session.state)}
+                          onClick={() => void release(flow)}
+                        >
+                          <PowerOff className="h-3.5 w-3.5" /> {t('wf.releaseFlow')}
+                        </Button>
+                      </span>
                     </Hint>
                   )}
                 </div>

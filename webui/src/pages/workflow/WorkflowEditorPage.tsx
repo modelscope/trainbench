@@ -254,10 +254,10 @@ export function WorkflowEditorPage() {
           msToken ? listMsModels({ apiKey: msToken }).catch(() => null) : Promise.resolve(null),
         ]);
         setMsModelIds(new Set((ms?.models ?? []).map((m) => m.model)));
-        /* Merge manually added MS inference entries with the popularity list, deduplicated */
+        /* Merge manually added MS inference entries with the popularity list (a same-name manual entry replaces the official one) */
         const merged = mergeMsModels(ms, configs);
-        setModelConfigs(merged);
-        setAiModel((prev) => prev || ms?.default || merged.find((c) => c.alive !== false)?.id || '');
+        setModelConfigs(merged.models);
+        setAiModel((prev) => prev || merged.default || merged.models.find((c) => c.alive !== false)?.id || '');
       } catch {
         /* Model list unreachable: the AI panel shows no available model and send falls back to the offline script */
       }
@@ -935,6 +935,9 @@ export function WorkflowEditorPage() {
       } catch (error) {
         if (pollGeneration.current !== generation) return;
         setRunState('idle');
+        /* A failed submit never enters polling and the log panel would freeze on the placeholder rows --
+         * write the error into the panel so it is directly visible on the run log, not just in a vanishing toast */
+        setLogLines((lines) => [...lines, `[TrainBench] Submit failed: ${String(error)}`]);
         toast.error(String(error));
       } finally {
         if (pollGeneration.current === generation) {
@@ -983,7 +986,14 @@ export function WorkflowEditorPage() {
   const releaseSession = () => {
     /* The button outlives the run: a run's end clears activeRun (the poll stops) while runId is kept for the output preview, so the session id is read from whichever is live -- reading only activeRun made the click a silent no-op on every ended run, and a session that has run is never reaped otherwise. */
     const id = activeRun.current?.id ?? runId;
-    if (!id || runState === 'running') return;
+    if (!id) {
+      toast.warning(t('wf.noActiveRun'));
+      return;
+    }
+    if (runState === 'running') {
+      toast.warning(t('wf.flowReleaseBusy'));
+      return;
+    }
     stopPoll();
     releaseWorkflowSession(id)
       .then(() => {

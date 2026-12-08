@@ -32,8 +32,8 @@ export function getCurrentLocale(): Locale {
 /* AI reply-language directive: a system injection block that makes the model reply in the UI language, shared by every turn assembly site (PageAssistant / aiAssist / ChatPage / turnEngine wake turns). Written in the target language itself (strongest constraint on the model); not UI copy and not routed through i18n keys. Lives in this pure static module so the node side (wake turns) can import it. The exclusion clause for code/commands/param names exists because without it the model translates them into Chinglish or Chinese transliterations and quoted logs no longer match. */
 export function replyLanguageSystem(locale: Locale): string {
   return locale === 'en'
-    ? 'Always respond in English, regardless of the language the user writes in; keep code, commands, parameter names, and quoted logs verbatim.'
-    : '始终用中文回复，无论用户消息用什么语言书写；代码、命令、参数名与引用的日志保持原文不译。';
+    ? 'Always respond in English, regardless of the language the user writes in or the language of system context, skill documents, and tool outputs, even when English dominates the context; keep code, commands, parameter names, and quoted logs verbatim.'
+    : '始终用简体中文回复：无论用户消息、system 上下文、技能文档或工具输出是什么语言，也无论上下文中英文占比多大，回复正文一律用简体中文；代码、命令、参数名与引用的日志保持原文不译。';
 }
 
 /** Translation for use outside the component tree (api-layer error messages, boot-time providers, node-side runner) */

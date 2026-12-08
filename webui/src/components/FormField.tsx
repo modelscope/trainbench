@@ -201,11 +201,14 @@ export function SegmentedControl({
         if (v) onChange?.(v);
       }}
     >
+      {/* flex-auto (basis=content width) rather than flex-1 (basis=0): the filled-to-equal-width look is
+          unchanged, but when the combined content width exceeds the container the items wrap (the container
+          is already flex-wrap) instead of splitting into narrow cells that poke the glyphs past the edge */}
       {options.map((o) => (
         <ToggleGroupItem
           key={o.value}
           value={o.value}
-          className={cn('text-[13px]', block && 'flex-1')}
+          className={cn('text-[13px]', block && 'flex-auto')}
         >
           {o.label}
         </ToggleGroupItem>

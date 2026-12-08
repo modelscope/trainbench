@@ -280,6 +280,13 @@
 
   body {
     @apply bg-background text-foreground font-sans antialiased;
+    /*
+     * Long-word break insurance: in the English UI, unbreakable strings such as model names/paths/URLs run
+     * much wider than CJK text; when one does not fit, break the word here instead of letting min-width:auto
+     * flex/grid text poke past the card edge. Only fires when a single word exceeds the container, so normal
+     * CJK/Latin layout is untouched; white-space: pre code blocks are unaffected, scroll containers unchanged.
+     */
+    overflow-wrap: break-word;
   }
 
   /* Tabular numbers avoid width jitter when metrics update. */

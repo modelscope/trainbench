@@ -52,6 +52,8 @@ export interface EvalTaskInfo {
   modelId: string;
   /** User-edited display name; when unset the list joins "model - dataset summary" */
   name?: string;
+  /** Name origin: 'ai' for auto research naming (the session short-name segment joins display translation), 'user' for manual renames (the whole string is exempt) */
+  nameBy?: 'ai' | 'user';
   model: string;
   baseUrl: string;
   items: EvalItem[];
@@ -70,6 +72,20 @@ export interface EvalTaskInfo {
   extraArgs?: string;
   /** Local direct-eval mode: when set, the eval_url/api key path is not used */
   local?: EvalLocalTarget;
+}
+
+/** Split a three-segment eval name ('Auto Research · session short name · dataset') into [shortName, dataset]; null for any other shape (user-renamed strings / technical 'model · summary' joins) -- callers translate only the short-name segment: the prefix (neutral proper noun) and technical names never enter the translation channel. */
+export function splitEvalName(label: string): [string, string] | null {
+  const parts = label.split(' · ');
+  return parts.length === 3 && parts[0] === 'Auto Research' ? [parts[1], parts[2]] : null;
+}
+
+/** Display value of the model under test: manual evals (api mode) = the deployment instance name (modelId is the served-name, identical to the actual --model value); research auto evals (modelId prefixed research:, local direct eval) = 'base · checkpoint basename' -- the internal routing key is not user-facing, the real subject is the base with a LoRA checkpoint; with no checkpoint (full base) only the base name shows. */
+export function evalUnderTestLabel(info: EvalTaskInfo): string {
+  if (!info.modelId.startsWith('research:')) return info.modelId;
+  const ckpt = info.local?.adapters?.[0];
+  const base = ckpt ? ckpt.split('/').pop() || ckpt : undefined;
+  return base ? `${info.model} · ${base}` : info.model;
 }
 
 /** EvalScope dataset registry (207 benchmarks, cached by the server) */

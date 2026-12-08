@@ -21,7 +21,11 @@ export function useTrCtx(): PanelTrCtx | null {
           msToken ? listMsModels({ apiKey: msToken }).catch(() => null) : Promise.resolve(null),
         ]);
         setMsModelIds(new Set((ms?.models ?? []).map((m) => m.model)));
-        setTrModel(settings.aiModel || ms?.default || configs[0]?.id || '');
+        /* Registered models come first in the fallback order: the MS list default is only a popularity pick, and
+         * the top entry may have no provider at the inference gateway (Kimi-K3.1-Pro reported "no provider
+         * supported" in practice) -- falling onto it silently kills the whole translation surface (every batched
+         * request 4xx, callers fall back to the raw text) */
+        setTrModel(settings.aiModel || configs[0]?.id || ms?.default || '');
       } catch {
         /* Model list unreachable: no translation context, show raw text */
       }

@@ -37,8 +37,14 @@ function ToggleGroup({
       data-size={size}
       data-spacing={spacing}
       style={{ "--gap": spacing } as React.CSSProperties}
+      /*
+       * flex-wrap is the segment bar's adaptive floor: w-fit already computes
+       * min(total content width, available width); a narrow container absorbs overflow by wrapping instead of
+       * poking past the card edge. Items stay shrink-0 -- segment names are click targets, prefer wrapping
+       * over squashing/truncation; a wide container still fits a single row, visually as before.
+       */
       className={cn(
-        "group/toggle-group flex w-fit items-center gap-[--spacing(var(--gap))] rounded-md data-[spacing=default]:data-[variant=outline]:shadow-xs",
+        "group/toggle-group flex w-fit flex-wrap items-center gap-[--spacing(var(--gap))] rounded-md data-[spacing=default]:data-[variant=outline]:shadow-xs",
         className
       )}
       {...props}

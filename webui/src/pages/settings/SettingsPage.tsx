@@ -3,16 +3,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import type { ReactNode } from 'react';
-import { ChevronDown, Lightbulb, Bot, Globe, KeyRound, Palette, Undo2, Plus, Pencil, Trash2, Terminal, FolderInput, SlidersHorizontal, Sparkles } from 'lucide-react';
+import { ChevronDown, Lightbulb, Bot, Globe, KeyRound, Palette, Undo2, Plus, Pencil, Trash2, Terminal, FolderInput, SlidersHorizontal, Sparkles, RefreshCw, ExternalLink } from 'lucide-react';
 import { toast } from 'sonner';
 import { PageHeader } from '@/components/PageHeader';
 import { Column } from '@/components/Column';
+import { VendorIcon } from '@/components/VendorIcon';
 import { NumberInput, SegmentedControl, SelectInput } from '@/components/FormField';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { TIPS } from '@/config/tips';
+import { CUSTOM_PROVIDER, MODEL_PROVIDERS, findProvider, modelsEndpoint } from '@/config/modelProviders';
 import { apiBase } from '@/api/base';
 import { useSettings, CONTEXT_LENGTHS, type ContextLength } from '@/settings/SettingsContext';
 import { LOCALES, useT } from '@/i18n';
@@ -33,7 +35,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { deleteModel, listModels, saveModel, type ModelConfig } from '@/api/models';
 import { useRemoteLoras } from '@/hooks/useRemoteListing';
-import { remoteLoraOption } from '@/api/catalog';
+import { isTwinkleBaseUrl, remoteLoraOption } from '@/api/catalog';
 import { ColorSchemeEditor } from './ColorSchemeEditor';
 
 /** Model config form state: id is read-only when editing an existing model (id is the primary key; renaming means adding a new config) */
@@ -49,6 +51,11 @@ const EMPTY_DRAFT: Draft = {
   note: '',
   editing: false,
 };
+
+const providerOptions = (group: 'cloud' | 'server') =>
+  MODEL_PROVIDERS.filter((p) => p.group === group).map((p) => ({ value: p.id, label: p.label }));
+const CLOUD_PROVIDERS = providerOptions('cloud');
+const SERVER_PROVIDERS = providerOptions('server');
 
 /* Credential input that never echoes a stored value (the server returns '***'): focus clears the mask, blurring an untouched field restores it.
    Empty or masked posts keep the stored value; removing it is a separate explicit action (onClear), shown only while a value is stored. */
@@ -138,6 +145,41 @@ export function SettingsPage() {
     });
   };
 
+  /* Models served by the endpoint in the draft, read from its own /models. Keyed by the endpoint they came from, so editing the Base URL drops the list. */
+  const [served, setServed] = useState<{ endpoint: string; models: string[] } | null>(null);
+  const [loadingModels, setLoadingModels] = useState(false);
+
+  const loadModels = async () => {
+    if (!draft) return;
+    if (!draft.baseUrl.trim()) {
+      toast.error(t('md.needBaseUrl'));
+      return;
+    }
+    const endpoint = modelsEndpoint(draft.baseUrl);
+    setLoadingModels(true);
+    try {
+      const key = draft.apiKey && draft.apiKey !== '***' ? draft.apiKey : '';
+      const res = await fetch(endpoint, { headers: key ? { Authorization: `Bearer ${key}` } : undefined });
+      if (!res.ok) throw new Error(String(res.status));
+      const body = (await res.json()) as { data?: unknown; models?: unknown };
+      const list = (Array.isArray(body.data) ? body.data : Array.isArray(body.models) ? body.models : []) as {
+        id?: unknown;
+        name?: unknown;
+      }[];
+      const models = [...new Set(list.map((m) => String(m.id ?? m.name ?? '')).filter(Boolean))];
+      if (!models.length) {
+        toast.warning(t('md.loadModelsEmpty'));
+        return;
+      }
+      setServed({ endpoint, models });
+      toast.success(t('md.modelsLoaded', { n: models.length }));
+    } catch (e) {
+      toast.error(t('md.loadModelsFailed', { msg: String(e) }));
+    } finally {
+      setLoadingModels(false);
+    }
+  };
+
   const refreshModels = useCallback(async () => {
     try {
       setModels(await listModels());
@@ -153,7 +195,7 @@ export function SettingsPage() {
       return;
     }
     try {
-      await saveModel({ ...draft, id: draft.id.trim() });
+      await saveModel({ ...draft, id: draft.id.trim(), ...(twinkleDraft ? {} : { adapterUri: undefined }) });
       toast.success(t('common.saved', { name: draft.id.trim() }));
       setDraft(null);
       await refreshModels();
@@ -248,6 +290,12 @@ export function SettingsPage() {
       toast.error(String(e));
     }
   };
+
+  const provider = draft ? findProvider(draft.baseUrl) : undefined;
+  const servedModels = draft && served?.endpoint === modelsEndpoint(draft.baseUrl) ? served.models : [];
+  /* adapter_uri only reaches a twinkle-server gateway, and a cloud API's model field is the API's model parameter rather than a deployment name */
+  const twinkleDraft = draft ? isTwinkleBaseUrl(draft.baseUrl, settings.serverBaseUrl) : false;
+  const cloudApiDraft = provider?.group === 'cloud';
 
   /* Expo mode login gate: the settings page holds this session's preferences (in memory) and requires login first. No gate in normal mode - single-user self-hosting, the machine-side files are the user's own. */
   return (
@@ -498,24 +546,35 @@ export function SettingsPage() {
           </Row>
         </Group>
 
-        {/* ModelScope access token (PAT): auth for the research chat's default model, the Tinker service and remote training. Empty falls back to the MS_TOKEN env at startup; stored values never echo back (masked GET). Demo mode keeps it in browser session memory only. */}
+        {/* ModelScope access token (PAT): auth for the research chat's default model, the Twinkle service and remote training. Empty falls back to the MS_TOKEN env at startup; stored values never echo back (masked GET). Demo mode keeps it in browser session memory only. */}
         <Group id="ms-token" icon={<KeyRound size={13} />} title={t('settings.msToken')}>
           <Row label={t('settings.msToken')} hint={t('settings.msTokenHint')}>
-            <TokenInput
-              value={settings.msToken}
-              onChange={(v) => update('msToken', v)}
-              placeholder="ms-…"
-              className="w-64"
-              onClear={() => clearCredential('msToken')}
-            />
-            {/* Caught here: a browser cannot put such a value into a request header, every later request would throw */}
-            {settings.msToken && !/^[\x21-\x7e]+$/.test(settings.msToken.trim()) && (
-              <p className="text-destructive text-xs">{t('settings.msTokenCharset')}</p>
-            )}
+            <div className="flex flex-col items-end gap-1.5">
+              <TokenInput
+                value={settings.msToken}
+                onChange={(v) => update('msToken', v)}
+                placeholder="ms-…"
+                className="w-64"
+                onClear={() => clearCredential('msToken')}
+              />
+              <a
+                href={t('settings.msTokenUrl')}
+                target="_blank"
+                rel="noreferrer"
+                className="text-primary inline-flex items-center gap-1 text-xs hover:underline"
+              >
+                {t('token.introGet')}
+                <ExternalLink size={11} className="flex-none" />
+              </a>
+              {/* Caught here: a browser cannot put such a value into a request header, every later request would throw */}
+              {settings.msToken && !/^[\x21-\x7e]+$/.test(settings.msToken.trim()) && (
+                <p className="text-destructive text-xs">{t('settings.msTokenCharset')}</p>
+              )}
+            </div>
           </Row>
         </Group>
 
-        {/* HuggingFace access token: credential for downloading gated/private models when hub=hf (HF_TOKEN). Independent of the MS token: that one covers the research chat/Tinker inference API, this one the download channel; when empty it falls back to the standard HF_TOKEN exported in the shell. */}
+        {/* HuggingFace access token: credential for downloading gated/private models when hub=hf (HF_TOKEN). Independent of the MS token: that one covers the research chat/Twinkle inference API, this one the download channel; when empty it falls back to the standard HF_TOKEN exported in the shell. */}
         <Group id="hf-token" icon={<KeyRound size={13} />} title={t('settings.hfToken')}>
           <Row label={t('settings.hfToken')} hint={t('settings.hfTokenHint')}>
             <TokenInput
@@ -530,6 +589,7 @@ export function SettingsPage() {
 
         {/* Model configs: manually registered OpenAI-compatible connections (the other half of the chat page dropdown). Local services started from the deploy page are registered/removed there and not shown here; there may be many entries, so the group is collapsible. Machine-side read-only in demo mode (writes are rejected by the server with 403). */}
         <Group
+          id="model-connections"
           icon={<Bot size={13} />}
           title={t('md.title')}
           desc={mode === 'expo' ? t('md.descExpo') : t('md.descNormal')}
@@ -557,25 +617,56 @@ export function SettingsPage() {
                   {draft.editing ? t('common.editing', { id: draft.id }) : t('md.add')}
                 </div>
                 <div className="grid gap-4 md:grid-cols-2">
-                  <Field
-                    label={t('common.name')}
-                    hint={t('md.nameHint')}
-                    value={draft.id}
-                    disabled={draft.editing}
-                    onChange={(v) => setDraft({ ...draft, id: v })}
-                  />
-                  <Field
-                    label={t('dp.servedName')}
-                    hint={t('md.modelHint')}
-                    value={draft.model}
-                    onChange={(v) => setDraft({ ...draft, model: v })}
-                  />
-                  <Field
-                    label="Base URL"
-                    hint={t('md.baseUrlHint')}
-                    value={draft.baseUrl}
-                    onChange={(v) => setDraft({ ...draft, baseUrl: v })}
-                  />
+                  <Field label={t('md.provider')} hint={t('md.providerHint')}>
+                    <div className="flex items-center gap-2">
+                      <div className="min-w-0 flex-1">
+                        <SelectInput
+                          className="h-8"
+                          value={provider?.id ?? CUSTOM_PROVIDER}
+                          onChange={(v) => {
+                            const p = MODEL_PROVIDERS.find((x) => x.id === v);
+                            if (p) setDraft({ ...draft, baseUrl: p.baseUrl });
+                          }}
+                          groups={[
+                            { label: t('md.groupCloud'), options: CLOUD_PROVIDERS },
+                            { label: t('md.groupServer'), options: SERVER_PROVIDERS },
+                            { label: '', options: [{ value: CUSTOM_PROVIDER, label: t('md.providerCustom') }] },
+                          ]}
+                          placeholder={t('md.providerCustom')}
+                        />
+                      </div>
+                      {provider?.docs && (
+                        <a
+                          href={provider.docs}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-muted-foreground hover:text-foreground shrink-0 text-xs underline"
+                        >
+                          {t('md.docs')}
+                        </a>
+                      )}
+                    </div>
+                  </Field>
+                  <Field label="Base URL" hint={t('md.baseUrlHint')}>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        value={draft.baseUrl}
+                        onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
+                        placeholder={t('md.baseUrlHint')}
+                        className="h-8 min-w-0 flex-1 text-[13px]"
+                      />
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-8 shrink-0"
+                        disabled={loadingModels}
+                        onClick={() => void loadModels()}
+                      >
+                        <RefreshCw className={cn(loadingModels && 'animate-spin')} />
+                        {loadingModels ? t('md.loadingModels') : t('md.loadModels')}
+                      </Button>
+                    </div>
+                  </Field>
                   <Field
                     label="API Key"
                     hint={t('md.keyHint')}
@@ -584,17 +675,43 @@ export function SettingsPage() {
                     onChange={(v) => setDraft({ ...draft, apiKey: v })}
                   />
                   <Field
+                    label={t('common.name')}
+                    hint={t('md.nameHint')}
+                    value={draft.id}
+                    disabled={draft.editing}
+                    onChange={(v) => setDraft({ ...draft, id: v })}
+                  />
+                  <Field
+                    label={cloudApiDraft ? t('md.modelApiName') : t('dp.servedName')}
+                    hint={cloudApiDraft ? t('md.modelApiHint') : t('md.modelHint')}
+                    value={draft.model}
+                    onChange={(v) => setDraft({ ...draft, model: v })}
+                  />
+                  {servedModels.length > 0 && (
+                    <Field label={t('md.pickModel')} hint={t('md.modelsLoaded', { n: servedModels.length })}>
+                      <SelectInput
+                        className="h-8"
+                        value={servedModels.includes(draft.model) ? draft.model : undefined}
+                        onChange={(v) => setDraft({ ...draft, model: v, id: draft.id.trim() || v })}
+                        options={servedModels.map((m) => ({ value: m, label: m }))}
+                        placeholder={t('md.pickModelPh')}
+                      />
+                    </Field>
+                  )}
+                  <Field
                     label={t('common.note')}
                     hint={t('md.noteHint')}
                     value={draft.note ?? ''}
                     onChange={(v) => setDraft({ ...draft, note: v })}
                   />
-                  <Field
-                    label={t('md.adapterUri')}
-                    hint={t('md.adapterUriHint')}
-                    value={draft.adapterUri ?? ''}
-                    onChange={(v) => setDraft({ ...draft, adapterUri: v.trim() || undefined })}
-                  />
+                  {twinkleDraft && (
+                    <Field
+                      label={t('md.adapterUri')}
+                      hint={t('md.adapterUriHint')}
+                      value={draft.adapterUri ?? ''}
+                      onChange={(v) => setDraft({ ...draft, adapterUri: v.trim() || undefined })}
+                    />
+                  )}
                 </div>
                 <div className="flex justify-end gap-2">
                   <Button variant="ghost" size="sm" onClick={() => setDraft(null)}>
@@ -615,7 +732,7 @@ export function SettingsPage() {
           {manualModels.map((m) => (
             <div key={m.id} className="border-border/60 flex items-center gap-3 border-b px-0.5 py-3.5">
               <span className="bg-primary/10 text-primary flex size-8 flex-none items-center justify-center rounded-lg">
-                <Bot size={15} />
+                <VendorIcon id={`${m.baseUrl} ${m.model}`} className="size-4" />
               </span>
               <div className="min-w-0 flex-1">
                 <div className="text-foreground flex items-baseline gap-2 truncate text-sm font-medium">
@@ -825,7 +942,7 @@ function Row({ label, hint, children }: { label: string; hint?: string; children
   );
 }
 
-/** One form cell: label + description + input, compact vertical layout (model config form) */
+/** One form cell: label + description + input, compact vertical layout (model config form). children replaces the text input (a select, an input with an action button) and switches the wrapper off <label>, whose implicit association would forward label clicks to the control. */
 function Field({
   label,
   hint,
@@ -833,26 +950,31 @@ function Field({
   onChange,
   disabled,
   password,
+  children,
 }: {
   label: string;
   hint: string;
-  value: string;
-  onChange: (v: string) => void;
+  value?: string;
+  onChange?: (v: string) => void;
   disabled?: boolean;
   password?: boolean;
+  children?: ReactNode;
 }) {
+  const Tag = children ? 'div' : 'label';
   return (
-    <label className="flex flex-col gap-1.5">
+    <Tag className="flex flex-col gap-1.5">
       <span className="text-foreground text-[13px] font-medium">{label}</span>
-      <Input
-        value={value}
-        disabled={disabled}
-        type={password ? 'password' : 'text'}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={hint}
-        className="h-8 text-[13px]"
-      />
+      {children ?? (
+        <Input
+          value={value}
+          disabled={disabled}
+          type={password ? 'password' : 'text'}
+          onChange={(e) => onChange?.(e.target.value)}
+          placeholder={hint}
+          className="h-8 text-[13px]"
+        />
+      )}
       <span className="text-muted-foreground text-xs">{hint}</span>
-    </label>
+    </Tag>
   );
 }

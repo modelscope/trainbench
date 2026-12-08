@@ -12,10 +12,7 @@ import { useSettings } from '@/settings/SettingsContext';
 /** 'Already prompted' flag (non-sensitive), kept per TAB: in expo mode the token itself lives in the tab's sessionStorage and is gone when the tab closes, so a browser-level flag would prompt once per browser and leave every later tab without a token and without the prompt -- chat still works on the machine-side connections, and the first remote training / Auto Research request is rejected for a missing token. */
 const INTRO_KEY = 'trainbench.token-intro';
 
-/** Page to obtain a ModelScope personal access token */
-const TOKEN_URL = 'https://modelscope.cn/my/myaccesstoken';
-
-/** Token guidance for demo mode (local mode uses the TourDialog tour, not this): shown when the token is empty and it has not been prompted before - explains what the PAT is for (default model for research chats, Tinker service), gives the link, and states what works without one. Once per tab while the token is empty; skippable; configurable later in settings. */
+/** Token guidance for demo mode (local mode uses the TourDialog tour, not this): shown when the token is empty and it has not been prompted before - explains what the PAT is for (default model for research chats, Twinkle service), gives the link, and states what works without one. Once per tab while the token is empty; skippable; configurable later in settings. */
 export function TokenIntroDialog() {
   const { t } = useT();
   const { settings, update, loaded, mode } = useSettings();
@@ -70,7 +67,7 @@ export function TokenIntroDialog() {
             type="password"
           />
           <a
-            href={TOKEN_URL}
+            href={t('settings.msTokenUrl')}
             target="_blank"
             rel="noreferrer"
             className="text-primary inline-flex items-center gap-1 text-xs hover:underline"

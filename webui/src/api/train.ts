@@ -48,6 +48,9 @@ export interface TrainTaskInfo {
   updatedAt?: string;
   step?: number;
   totalSteps?: number;
+  /** Wall-clock progress from v5's step-line suffix ('0:53:41' / '0:10:00'); absent for older training sides */
+  elapsed?: string;
+  eta?: string;
   metrics: TrainMetric[];
 }
 
@@ -154,7 +157,7 @@ export function trainTaskLabel(t: TrainTaskInfo): string {
 }
 
 /** One spawn argument as a terminal word: an argument holding whitespace or a shell metacharacter is single-quoted, and a quote inside it is written the POSIX way (close the run, an escaped quote, reopen), so the pasted command hands the CLI the same argument the task was spawned with. */
-function shellWord(arg: string): string {
+export function shellWord(arg: string): string {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 

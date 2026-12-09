@@ -6,7 +6,7 @@ import { MODULES } from '@/theme/modules';
 import { PageAssistant } from '@/components/PageAssistant';
 import { useSettings } from '@/settings/SettingsContext';
 import { mapTaskStatus, type TaskItem } from '@/mock/types';
-import { listTrains, renameTrain, stopTrain, trainTaskLabel, type TrainTaskInfo } from '@/api/train';
+import { deleteTrainRecord, listTrains, renameTrain, stopTrain, trainTaskLabel, type TrainTaskInfo } from '@/api/train';
 import { useT } from '@/i18n';
 
 /** Backend train status -> list page task status */
@@ -71,6 +71,12 @@ export function TrainListPage() {
             await stopTrain(id);
             await refresh();
           },
+          onDelete: async (id) => {
+            await deleteTrainRecord(id);
+            await refresh();
+          },
+          /* Train-specific confirm copy: the record goes away but checkpoints are training products worth gigabytes - say out loud that they stay on disk */
+          deleteDesc: t('tdl.deleteHint'),
         }}
       />
       <PageAssistant

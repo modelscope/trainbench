@@ -12,7 +12,6 @@ import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { MODULES } from '@/theme/modules';
 import { listScriptCandidates, listScripts, startScript } from '@/api/scripts';
-import { pushRecent } from '@/store/recent';
 import { useT } from '@/i18n';
 
 /** New script task: a script path inside the workspace (file or multi-file directory; directories locate the entry by convention: main.py / run.py / __main__.py first for python, then main.sh / run.sh / main.js / index.js for shell/node). Runs as a background task: any language (interpreter dispatched by extension), no time limit, live logs, stoppable anytime. New scripts are written with the agent in chat (write_file to the workspace, then rerun here) - paste/upload entries have been removed. */
@@ -84,11 +83,6 @@ export function ScriptsNewPage() {
         undefined,
         name.trim() || undefined,
       );
-      pushRecent({
-        id: `scripts:${id}`,
-        label: name.trim() || t('sc.taskLabel', { path: scriptPath }),
-        path: `/scripts/${id}/log`,
-      });
       toast.success(t('sc.started'));
       navigate('/scripts');
     } catch (e) {

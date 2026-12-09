@@ -19,7 +19,6 @@ import { MODULES } from '@/theme/modules';
 import { listCatalog, modelOption, listCkptCatalog, ckptOption, ckptPick, type CatalogEntry, type CkptEntry } from '@/api/catalog';
 import { listPlugins } from '@/api/plugins';
 import { listExports, startExport, type ExportTaskInfo } from '@/api/export';
-import { pushRecent } from '@/store/recent';
 import { prefillIntro, usePrefill } from '@/store/prefill';
 import { useT } from '@/i18n';
 
@@ -206,11 +205,6 @@ export function ExportNewPage() {
         ...(extraArgs.trim() ? { extraArgs: extraArgs.trim() } : {}),
         ...(gpuSel.mode === 'local' && gpuSel.cards.length ? { gpus: gpuSel.cards } : {}),
       });
-      pushRecent({
-        id: `export:${id}`,
-        label: t('exp.taskLabel', { name: adapters.trim() || model.trim().split('/').pop() || model.trim() }),
-        path: `/export/${id}/artifact`,
-      });
       toast.success(t('exp.started'));
       navigate('/export/history');
     } catch (e) {
@@ -276,7 +270,7 @@ export function ExportNewPage() {
           content: (
             <FieldStack>
               <Field label={t('exp.baseModel')} hint={t('exp.modelHint')}>
-                <ModelPicker value={pickedCkpt?.path ?? model} onChange={pickModel} groups={sourceModelGroups(modelOptions)} display={pickedCkpt ? ckptOption(pickedCkpt).label : undefined} allowCustom />
+                <ModelPicker value={pickedCkpt?.path ?? model} onChange={pickModel} groups={sourceModelGroups(modelOptions)} display={pickedCkpt ? ckptOption(pickedCkpt).label : undefined} allowCustom clearable />
               </Field>
               <Field
                 label={t('tn.pluginsLabel')}

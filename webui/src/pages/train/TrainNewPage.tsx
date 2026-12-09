@@ -25,7 +25,6 @@ import { parseRlPlacement, RlGpuPlanner, type RlPlacement, type RlPlacementInfo,
 import { ParallelPlanner } from './ParallelPlanner';
 import { defaultPlan, deriveGroups, planFlags, type ParallelPlan } from './parallelSpec';
 import { estimateMemorySharded } from './memoryEstimate';
-import { pushRecent } from '@/store/recent';
 import { prefillIntro, usePrefill } from '@/store/prefill';
 import {
   ALL_PARAMS, COMMON_TARGET_MODULES, EXPO_SERVER_URL, LORA_PARAMS, ONLINE_RL_PARAMS, ONLINE_RL_TYPES,
@@ -377,7 +376,7 @@ export function TrainNewPage() {
     });
   };
 
-  /* Run-mode switch: local is the CLI default, so selecting 'local' drops --mode (back to the unselected default display); leaving remote also clears both server fields, leaving ray clears ray_exp_name. Each only makes sense in its own mode; leftover values become dead flags silently ignored on the command line. */
+  /* Run-mode switch: local is the CLI default, so selecting 'local' drops --mode (back to the unselected default display); leaving remote also clears both server fields (they have a fallback chain — settings/hub default — that refills on switch-back, so wiping the task-level copy costs nothing). Ray-side values (ray_exp_name, cluster address) are deliberately KEPT: they are pure user input with no fallback source, the preview (L570) / server-side build (L2167) / submit (L682) layers all already filter them by mode, so keeping them matches the GPU-selection behavior — hidden ≠ revoked. */
   const changeMode = (next: string) => {
     setParam('mode', next === 'local' ? undefined : next);
     if (next !== 'remote') {
@@ -394,11 +393,6 @@ export function TrainNewPage() {
         return cleaned;
       });
     }
-    if (next !== 'ray') {
-      setParam('ray_exp_name', undefined);
-      /* Cluster address and ray_exp_name both belong to ray mode: cleared together on switch (values from the GPU section inputs) */
-      setGpuSel((prev) => (prev.rayAddress ? { ...prev, rayAddress: '' } : prev));
-    }
   };
 
   /* Remote server address prefill: demo mode locks training to remote (mode pinned to remote + default address prefilled); logged-in normal mode also prefills (editable, mode not pinned). Source: settings.serverBaseUrl, which at boot already carries the deployment default (TRAINBENCH_SERVER_BASE_URL) when the user set none; the public hub gateway is the last resort (ms). Waits for the settings to load: this page's effects run before the provider's load effect, so the setting is still empty on the first pass. The token never enters form state; it is injected from the login session on submit so it can't appear in the command preview or anywhere echoable. Depends on launch/token (refills if login state changes mid-way). */
@@ -413,10 +407,15 @@ export function TrainNewPage() {
       }));
       return;
     }
-    if (token) {
+    if (token && params.mode === 'remote') {
       setParams((prev) => (prev.server_base_url ? prev : { ...prev, server_base_url: fallback }));
     }
-  }, [launch, token, settings.serverBaseUrl, settingsLoaded]);
+    /* params.mode in deps: changeMode drops server_base_url when leaving remote (dead-flag cleanup), so
+       switching back to remote must re-offer the prefilled address - without this dependency the effect
+       never re-runs on mode switches and the field comes back empty (user-reported: settings address
+       visible on first entry, gone after local→remote round trip). Empty-only refill: a user-cleared or
+       hand-typed value is never overwritten. */
+  }, [launch, token, params.mode, settings.serverBaseUrl, settingsLoaded]);
 
   /* Run location drives GPU allocation: local (default) = pick local GPUs / declare card count; ray = declare count only (actual placement by the ray scheduler; local CUDA_VISIBLE_DEVICES doesn't apply); remote (Twinkle Server) = training runs on the remote server, no local GPUs to assign, whole group hidden. */
   const isRemoteMode = params.mode === 'remote';
@@ -448,11 +447,16 @@ export function TrainNewPage() {
     if (hit) setModel(hit.baseModel);
   };
   const isRayMode = params.mode === 'ray';
-  /* Converge the GPU tier when run mode changes: ray forces cluster, local forces local, and the other tier's leftover selection (card ids/count) is cleared, otherwise invisible stale values leak into the command preview and submission. Depends only on run mode: under local both tiers are freely switchable, and watching gpuSel.mode would immediately snap the user's manual switch to 'declare count' back (making it unclickable). */
+  /* Converge the GPU tier when run mode changes: ray forces cluster, local forces local. The other tier's selection
+     (card ids / declared count / ray address) is deliberately KEPT, not cleared: it stays hidden while inactive, the
+     command preview and the submit payload already filter by run mode, and keeping it matches the remote behavior
+     (remote returns early) — hidden ≠ revoked, the user's explicit picks survive a mode round-trip instead of being
+     silently wiped. Depends only on run mode: under local both tiers are freely switchable, and watching gpuSel.mode
+     would immediately snap the user's manual switch to 'declare count' back (making it unclickable). */
   useEffect(() => {
     if (isRemoteMode) return;
     const wanted = isRayMode ? 'cluster' : 'local';
-    if (gpuSel.mode !== wanted) setGpuSel({ ...EMPTY_GPU_SELECTION, mode: wanted });
+    if (gpuSel.mode !== wanted) setGpuSel((s) => ({ ...s, mode: wanted }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isRemoteMode, isRayMode]);
   /* Total GPU pool: always 0 for remote (remote execution uses no local cards); local tier takes the checked count, declare tier takes the declared number */
@@ -584,6 +588,11 @@ export function TrainNewPage() {
       toast.error(t('tn.errModel'));
       return t('tn.errModel');
     }
+    /* Remote + a local checkpoint path: the server cannot resolve machine-local paths (real-world failure: 404 on /api/v1/model/<local-path>/healthz). The picker already grays local candidates out; this gate covers values that bypass it (template prefill, AI-filled, custom input). */
+    if (isRemoteMode && model.trim().startsWith('/')) {
+      toast.error(t('tn.errRemoteLocalModel'));
+      return t('tn.errRemoteLocalModel');
+    }
     if (!datasets.length) {
       toast.error(t('tn.errDataset'));
       return t('tn.errDataset');
@@ -661,11 +670,6 @@ export function TrainNewPage() {
         ...(launch !== 'expo' && !isRemoteMode && isRayMode && gpuSel.rayAddress.trim()
           ? { rayAddress: gpuSel.rayAddress.trim() }
           : {}),
-      });
-      pushRecent({
-        id: `train:${id}`,
-        label: t('tn.trainLabel', { name: model.trim().split('/').pop() || model.trim() }),
-        path: `/train/${id}/metrics`,
       });
       toast.success(t('tn.started'));
       /* The list moved under the history tab; /train is the form itself now */
@@ -916,7 +920,7 @@ export function TrainNewPage() {
     );
   };
 
-  /* Run location: the two server fields serve remote only and ray_exp_name serves ray only; all hidden under local (default). Demo mode locks remote: neither the mode selector nor ray_exp_name renders (no local/cluster choice), server fields always shown. It closes the default flow (type → model → dataset → core params → where to run); everything after it is collapsed advanced groups. */
+  /* Run location: the two server fields serve remote only and ray_exp_name serves ray only; all hidden under local (default). Demo mode locks remote: neither the mode selector nor ray_exp_name renders (no local/cluster choice), server fields always shown. It leads the page (top section): where to run is picked before anything else; type → model → dataset → core params follow, then collapsed advanced groups. */
   const runLocationSection = {
     title: t('tf.groupRun'),
     content: (
@@ -972,6 +976,7 @@ export function TrainNewPage() {
   }).length;
 
   const cliSections: ConfigSection[] = [
+    runLocationSection,
     {
       title: t('tn.secType'),
       content: (
@@ -1032,8 +1037,12 @@ export function TrainNewPage() {
         <FieldStack>
           <Field label={t('tn.modelLabel')} hint={t('tn.modelHint')}>
             <ModelPicker value={ckptField.selectedPath ?? model} onChange={ckptField.onChange}
-              groups={sourceModelGroups(modelOptions)} display={ckptField.display}
-              onEditingChange={setModelEditing} allowCustom />
+              groups={sourceModelGroups(modelOptions).map((g) => (isRemoteMode && g.id === 'local'
+                ? /* Remote training runs on the server: local checkpoint paths cannot resolve there (a submitted task fails with a 404 on the model healthz), so the whole local tab grays out with a hover explanation */
+                  { ...g, disabled: true, disabledHint: t('tn.remoteLocalHint') }
+                : g))}
+              display={ckptField.display}
+              onEditingChange={setModelEditing} allowCustom clearable />
           </Field>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label={t('tn.tunerLabel')} hint={isRemoteMode ? t('tn.tunerRemoteHint') : t('tn.tunerHint')}>
@@ -1140,7 +1149,6 @@ export function TrainNewPage() {
       title: t('tf.groupHparam'),
       content: <FieldStack>{paramGrid(ALL_PARAMS.filter((f) => CORE_PARAM_KEYS.includes(f.key)))}</FieldStack>,
     },
-    runLocationSection,
     ...TRAIN_PARAMS.filter((g) => g.group !== 'tf.groupRun').map((g) => ({
       title: g.group === 'tf.groupHparam' ? `${t('tf.groupHparam')} · ${t('tn.advanced')}` : t(g.group),
       advanced: true,

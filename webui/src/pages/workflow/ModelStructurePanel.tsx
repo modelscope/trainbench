@@ -315,8 +315,8 @@ export function ModelStructurePanel({ node }: { node: GraphNode }) {
               tone="text-emerald-600"
               action={(
                 <div className="flex items-center gap-1.5">
-                  <span className="text-[10px] text-muted-foreground">{t('wf.structExact')}</span>
-                  <Switch checked={exact} disabled={measuring || megatron} onCheckedChange={setExact} />
+                  <span className="min-w-0 text-[10px] text-muted-foreground">{t('wf.structExact')}</span>
+                  <Switch className="shrink-0" checked={exact} disabled={measuring || megatron} onCheckedChange={setExact} />
                 </div>
               )}
             />
@@ -473,9 +473,11 @@ function SummaryCard({
         <span className="text-muted-foreground truncate text-[10px]">{label}</span>
         <span className="text-muted-foreground ml-auto truncate text-[9px]">{badge}</span>
       </div>
-      <div className="mt-1 flex min-h-6 items-center gap-2">
-        <span className={cn('truncate text-sm font-semibold', tone)}>{value}</span>
-        {action && <div className="ml-auto flex-none">{action}</div>}
+      {/* flex-wrap + shrinkable action: en 'Exact measurement'+switch exceeds the half-width card — first wraps to its own line, then the label wraps inside the line; zh fits on one line unchanged. min-w-0 on the value lets its truncate engage. */}
+      <div className="mt-1 flex min-h-6 flex-wrap items-center gap-x-2 gap-y-1">
+        <span className={cn('min-w-0 truncate text-sm font-semibold', tone)}>{value}</span>
+        {/* min-w-0 (not flex-none): on a half-width card even the lone wrapped action can exceed the content box (en label + switch ≈ 130px); shrinkable + inner label wrapping keeps it inside the border */}
+        {action && <div className="ml-auto min-w-0">{action}</div>}
       </div>
     </div>
   );

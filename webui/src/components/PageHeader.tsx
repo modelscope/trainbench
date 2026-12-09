@@ -30,7 +30,8 @@ export function PageHeader({
   return (
     <header className="relative z-10 shrink-0 border-b border-border/60 bg-background">
       <Column wide={wide} className="py-6">
-        {back}
+        {/* Cancel the ghost button's inner padding so the arrow/text sit flush with the title edge; the hover fill intentionally bleeds 10px into the gutter */}
+        {back && <div className="-mx-2.5">{back}</div>}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-3">

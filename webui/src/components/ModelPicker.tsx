@@ -1,6 +1,6 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
-import { useRef, useState } from 'react';
+import { useRef, useState, type MouseEvent } from 'react';
 import { Check, ChevronDown, Search } from 'lucide-react';
 import { cn } from 'cn';
 import { tStatic, useT } from '@/i18n';
@@ -24,6 +24,9 @@ export interface ModelGroup {
   label: string;
   options: ModelChoice[];
   actions?: { label: string; onSelect: () => void }[];
+  /** Whole-tab gray-out (e.g. local checkpoints under remote training): the tab is disabled and its hover explanation sits on a wrapping span — a disabled trigger swallows pointer events (Chrome shows no title on disabled controls) */
+  disabled?: boolean;
+  disabledHint?: string;
 }
 
 export function sourceModelGroups(options: SearchOption[]): ModelGroup[] {
@@ -33,7 +36,7 @@ export function sourceModelGroups(options: SearchOption[]): ModelGroup[] {
   ];
 }
 
-export function ModelPicker({ value, onChange, groups, display, className, disabled, allowCustom,
+export function ModelPicker({ value, onChange, groups, display, className, disabled, allowCustom, clearable,
   values, onValuesChange, max = 3, onEditingChange }: {
   value?: string;
   onChange?: (value: string) => void;
@@ -42,6 +45,8 @@ export function ModelPicker({ value, onChange, groups, display, className, disab
   className?: string;
   disabled?: boolean;
   allowCustom?: boolean;
+  /** Show an ✕ on the trigger that resets the selection (onChange('') / onValuesChange([])) without opening the popover. Off by default: chat-side consumers have no meaningful empty state; the create forms (train/deploy/export) opt in. */
+  clearable?: boolean;
   values?: string[];
   onValuesChange?: (values: string[]) => void;
   max?: number;
@@ -64,13 +69,21 @@ export function ModelPicker({ value, onChange, groups, display, className, disab
   const capped = short.length > 24 ? `${short.slice(0, 24)}…` : short;
   const label = values?.length ? t('picker.selectedCount', { n: values.length })
     : capped || t('picker.selectModel');
+  const hasValue = values ? values.length > 0 : Boolean(value);
+  const clear = (e: MouseEvent) => {
+    /* Keep the popover closed: Radix fires on the trigger element, so stopping here suffices */
+    e.preventDefault();
+    e.stopPropagation();
+    if (values && onValuesChange) onValuesChange([]);
+    else onChange?.('');
+  };
   const changeOpen = (next: boolean) => {
     setOpen(next);
     onEditingChange?.(next);
     if (next) {
       setQuery('');
-      const group = groups.find((g) => g.options.some((o) => o.value === value && !o.onSelect));
-      setTab(group?.id ?? (groups.find((g) => g.options.length)?.id || groups[0]?.id));
+      const group = groups.find((g) => g.options.some((o) => o.value === value && !o.onSelect) && !g.disabled);
+      setTab(group?.id ?? (groups.find((g) => g.options.length && !g.disabled)?.id || groups[0]?.id));
     }
   };
   const pick = (o: ModelChoice) => {
@@ -85,21 +98,26 @@ export function ModelPicker({ value, onChange, groups, display, className, disab
     }
   };
   return (
-    <Popover open={open} onOpenChange={changeOpen}>
-      <PopoverTrigger asChild>
-        <Button type="button" variant="outline" disabled={disabled}
-          className={cn('model-picker-trigger h-10 w-full min-w-0 justify-between gap-2 text-sm font-normal', className)}>
-          <span className="flex min-w-0 items-center gap-2"><VendorIcon id={`${value ?? ''} ${selected?.hint ?? ''} ${display ?? ''}`} className="text-primary" /><span className="truncate">{label}</span></span>
-          <ChevronDown size={14} className="shrink-0 text-muted-foreground" />
-        </Button>
-      </PopoverTrigger>
+    <div className="relative">
+      <Popover open={open} onOpenChange={changeOpen}>
+        <PopoverTrigger asChild>
+          <Button type="button" variant="outline" disabled={disabled}
+            className={cn('model-picker-trigger h-10 w-full min-w-0 justify-between gap-2 text-sm font-normal', className)}>
+            <span className="flex min-w-0 items-center gap-2"><VendorIcon id={`${value ?? ''} ${selected?.hint ?? ''} ${display ?? ''}`} className="text-primary" /><span className="truncate">{label}</span></span>
+            <ChevronDown size={14} className="shrink-0 text-muted-foreground" />
+          </Button>
+        </PopoverTrigger>
       <PopoverContent align="start" sideOffset={8} collisionPadding={12}
         className="flex max-h-[var(--radix-popover-content-available-height)] w-[420px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-lg p-0 shadow-lg"
         onOpenAutoFocus={(e) => { e.preventDefault(); input.current?.focus(); }}>
         <Tabs value={tab} onValueChange={setTab} className="min-h-0 flex-1 gap-0">
           <div className="shrink-0 border-b p-3">
             <TabsList className="w-full">
-              {groups.map((g) => <TabsTrigger key={g.id} value={g.id} className="flex-1">{g.label}</TabsTrigger>)}
+              {groups.map((g) => g.disabled
+                ? <span key={g.id} title={g.disabledHint} className="flex-1 cursor-not-allowed">
+                    <TabsTrigger value={g.id} disabled className="pointer-events-none w-full flex-1">{g.label}</TabsTrigger>
+                  </span>
+                : <TabsTrigger key={g.id} value={g.id} className="flex-1">{g.label}</TabsTrigger>)}
             </TabsList>
             <div className="relative mt-3">
               <Search size={15} className="pointer-events-none absolute left-3 top-3 text-muted-foreground" />
@@ -149,6 +167,15 @@ export function ModelPicker({ value, onChange, groups, display, className, disab
           })}
         </Tabs>
       </PopoverContent>
-    </Popover>
+      </Popover>
+      {/* Clear pill floats on the frame's top-right corner (absolute over the border); opt-in via clearable. Sits outside the trigger, so clicking it never opens the popover. */}
+      {clearable && !disabled && hasValue && (
+        <span role="button" aria-label={t('picker.clear')} title={t('picker.clear')}
+          onClick={clear}
+          className="absolute -top-2 right-2 z-10 cursor-pointer rounded-full border border-border bg-background px-1.5 text-[10px] leading-4 text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground">
+          {t('picker.clear')}
+        </span>
+      )}
+    </div>
   );
 }

@@ -10,7 +10,6 @@ import { PageAssistant } from '@/components/PageAssistant';
 import { useSettings } from '@/settings/SettingsContext';
 import { mapTaskStatus, type TaskItem } from '@/mock/types';
 import { getScriptLog, listScripts, renameScript, stopScript, type ScriptTaskInfo } from '@/api/scripts';
-import { renameRecent } from '@/store/recent';
 import { useT } from '@/i18n';
 import { toast } from 'sonner';
 
@@ -113,8 +112,6 @@ export function ScriptsDetailPage() {
           id
             ? async (_id, name) => {
                 await renameScript(_id, name);
-                /* The sidebar 'Recent' list stores the label snapshot taken at start; keep it in sync after renames */
-                renameRecent(`scripts:${_id}`, name);
                 await refresh();
               }
             : undefined

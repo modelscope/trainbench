@@ -20,7 +20,6 @@ import {
   type EvalDatasetInfo,
   type EvalItem,
 } from '@/api/eval';
-import { pushRecent } from '@/store/recent';
 import { prefillIntro, usePrefill } from '@/store/prefill';
 import { useT } from '@/i18n';
 
@@ -235,11 +234,6 @@ export function EvalNewPage() {
         }),
         ...(plugins.length ? { plugins } : {}),
         ...(extraArgs.trim() ? { extraArgs: extraArgs.trim() } : {}),
-      });
-      pushRecent({
-        id: `eval:${id}`,
-        label: t('ev.taskLabel', { name: modelId }),
-        path: `/eval/${id}/result`,
       });
       toast.success(t('ev.started'));
       navigate('/eval/history');

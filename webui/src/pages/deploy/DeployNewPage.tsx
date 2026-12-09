@@ -19,7 +19,6 @@ import { MODULES } from '@/theme/modules';
 import { listCatalog, modelOption, listCkptCatalog, ckptOption, ckptPick, type CatalogEntry, type CkptEntry } from '@/api/catalog';
 import { listPlugins } from '@/api/plugins';
 import { listDeploys, parallelFlags, startDeploy } from '@/api/deploy';
-import { pushRecent } from '@/store/recent';
 import { prefillIntro, usePrefill } from '@/store/prefill';
 import { useT } from '@/i18n';
 import { ParallelPlanner, type ParallelValue } from './ParallelPlanner';
@@ -237,12 +236,6 @@ export function DeployNewPage() {
         ...(parallel.pp > 1 ? { pp: parallel.pp } : {}),
         ...(parallel.ep ? { ep: true } : {}),
       });
-      /* Recorded in the sidebar 'Recent' list on launch; the task id is the dedup key, so launching other deployments does not evict it */
-      pushRecent({
-        id: `deploy:${id}`,
-        label: t('dp.taskLabel', { name: servedName.trim() || model.trim().split('/').pop() || model.trim() }),
-        path: `/deploy/${id}/overview`,
-      });
       toast.success(t('dp.started'));
       navigate('/deploy/history');
     } catch (e) {
@@ -321,7 +314,7 @@ export function DeployNewPage() {
           content: (
             <FieldStack>
               <Field label={t('dp.modelLabel')} hint={t('dp.modelHint')}>
-                <ModelPicker value={pickedCkpt?.path ?? model} onChange={pickModel} groups={sourceModelGroups(modelOptions)} display={pickedCkpt ? ckptOption(pickedCkpt).label : undefined} allowCustom />
+                <ModelPicker value={pickedCkpt?.path ?? model} onChange={pickModel} groups={sourceModelGroups(modelOptions)} display={pickedCkpt ? ckptOption(pickedCkpt).label : undefined} allowCustom clearable />
               </Field>
               <Field label={t('dp.servedName')} hint={t('dp.servedNameHint')}>
                 <Input

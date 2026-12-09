@@ -21,6 +21,7 @@ import {
   SquareTerminal,
   Sun,
   Workflow,
+  X,
   Zap,
 } from 'lucide-react';
 import { cn } from 'cn';
@@ -35,7 +36,7 @@ import type { ModuleKey } from '@/theme/modules';
 import { MODULES, NAV_GROUPS } from '@/theme/modules';
 import { features } from '@/config/features';
 import { useSettings } from '@/settings/SettingsContext';
-import { useRecent } from '@/store/recent';
+import { removeRecent, useRecent } from '@/store/recent';
 import { LOCALES, useT, type MessageKey } from '@/i18n';
 import { ChromeIconButton } from './ChromeIconButton';
 
@@ -233,7 +234,8 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
           </div>
         ))}
 
-        {/* Recent: objects the user actually touched (chats, deployments, ...), from store/recent.ts */}
+        {/* Recent: conversations the user actually chatted in (from store/recent.ts, chat ids only). Hover
+           reveals an X that removes just the shortcut - the conversation itself is untouched. */}
         {!collapsed && recent.length > 0 && (
           <>
             <SectionLabel>{t('common.recent')}</SectionLabel>
@@ -245,10 +247,22 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
                 className={row(
                   /* here is shaped like item.path (pathname + ?query) so chat items can match */
                   pathname + search === item.path || (pathname + search).startsWith(`${item.path}/`),
-                  'h-[30px]',
+                  'group relative h-[30px]',
                 )}
               >
                 <span className="truncate">{item.label}</span>
+                <button
+                  type="button"
+                  title={t('common.removeRecentHint')}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    removeRecent(item.id);
+                  }}
+                  className="text-muted-foreground/60 hover:text-state-failed absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-1 opacity-0 transition-opacity group-hover:opacity-100"
+                >
+                  <X size={12} />
+                </button>
               </Link>
             ))}
           </>

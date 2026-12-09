@@ -2,8 +2,6 @@
 
 /** Shell metrics. Height is a CSS variable: AppLayout computes it once and writes it on the window node, pages only reference contentHeight(), and the height follows automatically when the tips bar toggles. */
 
-/** Titlebar height, see Titlebar.tsx */
-export const TITLEBAR_H = 40;
 /** Padding between the window and the screen edges. 0: a tool UI fills the viewport, like VS Code / Linear. To restore a floating window set this to 14 and add padding plus a border on AppLayout's outer layer; all page heights follow automatically. --radius is for cards, buttons and overlays only — the shell itself needs no radius. */
 export const WINDOW_PAD = 0;
 /** Bottom tips bar height */
@@ -20,6 +18,6 @@ export function contentHeight(extra = 0): string {
 
 /** For AppLayout: the value to write into the available-height CSS variable */
 export function contentHeightValue(tipsVisible: boolean): string {
-  const fixed = WINDOW_PAD * 2 + TITLEBAR_H + (tipsVisible ? TIPSBAR_H : 0);
+  const fixed = WINDOW_PAD * 2 + (tipsVisible ? TIPSBAR_H : 0);
   return `calc(100vh - ${fixed}px)`;
 }

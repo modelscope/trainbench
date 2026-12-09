@@ -21,11 +21,19 @@ if (gate.status !== 0) {
 }
 
 const { createServer } = await import('vite');
+/* `--host <address>` (or `--host=<address>`) listens somewhere other than this machine; vite.config.ts
+ * owns the default, the client allowlist and the warning that goes with an open listen address. */
+const hostArgs = process.argv.slice(2);
+const hostFlag = hostArgs.findIndex((a) => a === '--host' || a.startsWith('--host='));
+const host = hostFlag === -1
+  ? undefined
+  : hostArgs[hostFlag] === '--host'
+    ? (hostArgs[hostFlag + 1] ?? true)
+    : hostArgs[hostFlag].slice('--host='.length);
 const server = await createServer({
   root: trainbenchRoot,
-  /* --host: a packaged install is typically driven from another machine / container */
   server: {
-    host: true,
+    ...(host === undefined ? {} : { host }),
     /* PORT pins the listen port (managed hosts put the service behind a known port);
      * strictPort there — silently drifting to another port is worse than failing. */
     ...(process.env.PORT

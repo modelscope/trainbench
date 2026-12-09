@@ -440,12 +440,12 @@ function Canvas({
 
           {/* Legend: only the data types actually used in the current graph; fifteen colors would go unread */}
           {legendTypes.length > 0 && (
-            <Panel position="bottom-left">
-              <div className="border-sidebar-border flex max-w-85 flex-wrap gap-x-3 gap-y-1 rounded-[10px] border bg-black/55 px-2.5 py-1.5 backdrop-blur-sm">
+            <Panel position="bottom-right">
+              <div className="flex max-w-85 flex-wrap gap-x-3 gap-y-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2">
                 {legendTypes.map((pt) => (
                   <span
                     key={pt}
-                    className="text-sidebar-foreground/60 inline-flex items-center gap-1.5 text-[11px]"
+                    className="inline-flex items-center gap-1.5 text-xs text-slate-300"
                   >
                     <span
                       className="h-[3px] w-3.5 rounded-sm"

@@ -23,7 +23,73 @@ export interface CatalogEntry {
 export async function listCatalog(): Promise<{ models: CatalogEntry[]; datasets: CatalogEntry[] }> {
   const res = await fetch(apiBase() + '/api/catalog');
   if (!res.ok) throw new Error(tStatic('api.readCatalogFailed', { status: res.status }));
-  return await res.json();
+  const body = (await res.json()) as { models: CatalogEntry[]; datasets: CatalogEntry[] };
+  return { models: body.models.filter(isTrainable).sort(compareModels), datasets: body.datasets };
+}
+
+/* Registry entries with no training path here: text-to-image and speech synthesis. */
+const UNSUPPORTED_TAGS = new Set(['t2i', 'tts']);
+
+function isTrainable(m: CatalogEntry): boolean {
+  return !m.tags.some((t) => UNSUPPORTED_TAGS.has(t));
+}
+
+/* The probe returns swift's registration order, which is oldest first (Qwen-1_8B before Qwen3), so the pickers sort on their own: the families TrainBench supports come first, newest generation first inside a family. */
+const FAMILIES: RegExp[] = [
+  /qwen/i,
+  /deepseek/i,
+  /llama/i,
+  /glm|chatglm|codegeex/i,
+  /internlm|internvl/i,
+  /(^|[^a-z])(yi|01-?ai)([^a-z]|$)/i,
+  /mistral|mixtral|codestral|pixtral/i,
+  /gemma/i,
+  /minimax/i,
+  /kimi|moonshot/i,
+  /hunyuan/i,
+  /ernie|paddle|baidu/i,
+];
+
+/** Family index by org first, then by model name (LLM-Research/Meta-Llama-3-8B has no org hint); unknown families sort last. */
+function familyRank(id: string): number {
+  const [org, name = ''] = id.split('/');
+  const byOrg = FAMILIES.findIndex((re) => re.test(org));
+  if (byOrg !== -1) return byOrg;
+  const byName = FAMILIES.findIndex((re) => re.test(name));
+  return byName === -1 ? FAMILIES.length : byName;
+}
+
+/** Version numbers of a model name (Qwen2.5-72B -> [2, 5]). Scanning stops at the first parameter size, so a name whose size leads (Qwen-72B-Chat-Int8, deepseek-moe-16b-chat) has no version and sorts after the versioned ones. */
+function versionOf(id: string): number[] {
+  const name = id.split('/').pop() ?? id;
+  for (const m of name.matchAll(/(\d+(?:[._]\d+)*)([A-Za-z]?)/g)) {
+    if (m[2] && /[bt]/i.test(m[2])) return [0];
+    return m[1].split(/[._]/).map(Number);
+  }
+  return [0];
+}
+
+/** Parameter count in billions (Qwen3-235B-A22B -> 235, Qwen3.8-2.4T-A95B -> 2400); 0 when the name carries none. */
+function sizeOf(id: string): number {
+  let max = 0;
+  for (const m of id.matchAll(/(\d+(?:\.\d+)?)\s*([BT])\b/gi)) {
+    max = Math.max(max, Number(m[1]) * (m[2].toUpperCase() === 'T' ? 1000 : 1));
+  }
+  return max;
+}
+
+function compareModels(a: CatalogEntry, b: CatalogEntry): number {
+  const family = familyRank(a.id) - familyRank(b.id);
+  if (family) return family;
+  const va = versionOf(a.id);
+  const vb = versionOf(b.id);
+  for (let i = 0; i < Math.max(va.length, vb.length); i++) {
+    const d = (vb[i] ?? 0) - (va[i] ?? 0);
+    if (d) return d;
+  }
+  const size = sizeOf(b.id) - sizeOf(a.id);
+  if (size) return size;
+  return a.id.localeCompare(b.id);
 }
 
 /* Local training checkpoints (/api/ckpt-catalog): the server scans ~/.trainbench/train live on each request, deleted ones vanish; kept separate from the /api/catalog probe cache. */
@@ -56,6 +122,8 @@ export function ckptOption(c: CkptEntry): SearchOption {
   return {
     value: c.path,
     label: `${short}:${c.name}`,
+    group: 'local',
+    badge: c.kind === 'lora' ? 'LoRA' : 'Full',
     hint: `${c.taskId} · ${tStatic(c.kind === 'lora' ? 'api.ckptLora' : 'api.ckptFull')}`,
   };
 }
@@ -68,12 +136,11 @@ export function ckptPick(map: Record<string, CkptEntry>, value: string): { model
   return { model: c.baseModel ?? '', adapters: c.path };
 }
 
-/* Local-checkpoint pick on the new-task pages: a full ckpt writes its path to model; a LoRA writes its training-time base to model and its path to adapters (editing model never clears adapters).
-   The page owns the model field; the hook only remembers the pick, and display captions it under the input since two ckpts of one base look identical. */
+/* checkpoint 选择联动基座与 adapter；换基座时解除自动绑定，避免携带旧模型的 LoRA。 */
 export function useCkptModelField(
   setModel: (v: string) => void,
   setAdapterPath: (path: string) => void,
-): { setCheckpoints: (ckpts: CkptEntry[]) => void; display?: string; onChange: (v: string) => void } {
+): { setCheckpoints: (ckpts: CkptEntry[]) => void; display?: string; selectedPath?: string; onChange: (v: string) => void } {
   const mapRef = useRef<Record<string, CkptEntry>>({});
   const [picked, setPicked] = useState<CkptEntry | null>(null);
 
@@ -82,8 +149,10 @@ export function useCkptModelField(
     setPicked(c ?? null);
     if (!c) {
       setModel(v);
+      if (picked?.kind === 'lora' && v !== picked.baseModel) setAdapterPath('');
     } else if (c.kind === 'full') {
       setModel(c.path);
+      setAdapterPath('');
     } else {
       setModel(c.baseModel ?? '');
       setAdapterPath(c.path);
@@ -92,14 +161,13 @@ export function useCkptModelField(
   const setCheckpoints = (ckpts: CkptEntry[]) => {
     mapRef.current = Object.fromEntries(ckpts.map((c) => [c.path, c]));
   };
-  return { setCheckpoints, display: picked ? ckptOption(picked).label : undefined, onChange };
+  return { setCheckpoints, display: picked ? ckptOption(picked).label : undefined, selectedPath: picked?.path, onChange };
 }
 
 /** Model entry -> search dropdown candidate (hint shows model_type and capability tags) */
-export function modelOption(m: CatalogEntry): { value: string; hint?: string } {
-  if (m.cached) return { value: m.id, hint: tStatic('api.cached') };
-  const hint = [m.modelType, ...m.tags.slice(0, 2)].filter(Boolean).join(' · ');
-  return { value: m.id, ...(hint ? { hint } : {}) };
+export function modelOption(m: CatalogEntry): SearchOption {
+  const hint = [m.cached ? tStatic('api.cached') : m.modelType, ...m.tags.slice(0, 2)].filter(Boolean).join(' · ');
+  return { value: m.id, group: m.cached ? 'local' : 'hub', badge: 'Base', ...(hint ? { hint } : {}) };
 }
 
 /* Remote twinkle-server listings: the session token travels in x-swift-api-key (empty token sends no header; the server uses its stored credential); base is the visitor's server_base_url, empty = hub default.

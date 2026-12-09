@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { Bot } from 'lucide-react';
 import { SelectInput } from '@/components/FormField';
+import { ModelPicker, type ModelGroup } from '@/components/ModelPicker';
 import { EngineApprovalCard } from '@/components/EngineApprovalCard';
 import { AiChatPanel } from '@/components/AiChatPanel';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
@@ -30,7 +31,7 @@ export function FlowAssistant({
   baseConv,
   model,
   apiKey,
-  modelOptions,
+  modelGroups,
   onModelChange,
 }: {
   open: boolean;
@@ -51,7 +52,7 @@ export function FlowAssistant({
   model: string;
   /** Session token for MS default models (sent with each turn for auth); models.json entries don't pass it */
   apiKey?: string;
-  modelOptions: { value: string; label: string }[];
+  modelGroups: ModelGroup[];
   onModelChange: (id: string) => void;
 }) {
   const [draft, setDraft] = useState('');
@@ -124,26 +125,19 @@ export function FlowAssistant({
 
         {/* Model and session dropdowns (same layout as the page assistant): the model only executes the next turn (history is model-agnostic); the session defaults to this experiment, any history session can be resumed */}
         <div className="border-border/60 flex items-center gap-2 border-y px-4 py-2.5">
+          <ModelPicker value={model} onChange={onModelChange} groups={modelGroups} disabled={streaming} className="h-9 min-w-0 flex-1 text-sm" />
           <SelectInput
-            value={model}
-            onChange={onModelChange}
-            options={modelOptions}
-            placeholder={t('assistant.noModel')}
-            disabled={!modelOptions.length || streaming}
-            className="text-muted-foreground h-7 flex-1 gap-1.5 truncate border-0 px-2 text-xs shadow-none"
-          />
-          <SelectInput
-            value={convId}
-            onChange={switchConv}
+            value={convId || '__new_session__'}
+            onChange={(v) => switchConv(v === '__new_session__' ? '' : v)}
             options={[
-              { value: '', label: t('assistant.newSession') },
+              { value: '__new_session__', label: t('assistant.newSession') },
               /* Only sessions owned by the flow page are listed (no cross-talk, none from the chat page); the current one not in the list (a resumed chat from the home-page AI) is added as an item so it can be switched back to */
               ...chats
                 .filter((c) => c.page === 'workflow' || c.id === convId)
                 .map((c) => ({ value: c.id, label: titleTr.get(c.title) ?? c.title })),
             ]}
             disabled={streaming}
-            className="text-muted-foreground h-7 flex-1 gap-1.5 truncate border-0 px-2 text-xs shadow-none"
+            className="text-muted-foreground h-9 flex-1 gap-1.5 truncate border-0 px-2 text-sm shadow-none"
           />
         </div>
 

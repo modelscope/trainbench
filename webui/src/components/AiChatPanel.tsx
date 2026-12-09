@@ -193,7 +193,7 @@ export function AiChatPanel<A>({
                 {m.role === 'user' || m.text || !!m.images?.length || (m.pending && !m.reasoning) ? (
                   <div
                     className={cn(
-                      'text-foreground max-w-full rounded-xl px-3 py-2 text-[13px] leading-[21px] whitespace-pre-wrap',
+                      'text-foreground max-w-full rounded-lg px-3 py-2 text-sm leading-6 whitespace-pre-wrap',
                       m.role === 'user' ? 'bg-secondary' : 'bg-card',
                     )}
                   >
@@ -303,7 +303,7 @@ export function AiChatPanel<A>({
               }
             }}
             placeholder={placeholder ?? t('chatPanel.placeholder')}
-            className="max-h-28 min-h-6 resize-none border-0 bg-transparent p-0 text-[13px] shadow-none focus-visible:ring-0"
+            className="max-h-28 min-h-6 resize-none border-0 bg-transparent p-0 text-sm shadow-none focus-visible:ring-0"
           />
           {onStop ? (
             /* Stop button with the same feel as the home page: press scaling + breathing glow + spinner after click */

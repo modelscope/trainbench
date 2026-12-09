@@ -6,7 +6,8 @@ import { Package } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfigFormShell } from '@/components/ConfigFormShell';
 import { EMPTY_GPU_SELECTION, GpuPicker, type GpuSelection } from '@/components/GpuPicker';
-import { SearchSelect, TagInput, type SearchOption } from '@/components/SearchSelect';
+import { TagInput, type SearchOption } from '@/components/SearchSelect';
+import { ModelPicker, sourceModelGroups } from '@/components/ModelPicker';
 import type { ConfigField } from '@/components/PageAssistant';
 import { Field, FieldStack, SelectInput } from '@/components/FormField';
 import { Input } from '@/components/ui/input';
@@ -18,7 +19,6 @@ import { MODULES } from '@/theme/modules';
 import { listCatalog, modelOption, listCkptCatalog, ckptOption, ckptPick, type CatalogEntry, type CkptEntry } from '@/api/catalog';
 import { listPlugins } from '@/api/plugins';
 import { listExports, startExport, type ExportTaskInfo } from '@/api/export';
-import { pushRecent } from '@/store/recent';
 import { prefillIntro, usePrefill } from '@/store/prefill';
 import { useT } from '@/i18n';
 
@@ -51,23 +51,24 @@ export function ExportNewPage() {
   /* Local training ckpts: path -> entry (selecting one also fills model/adapters) */
   const [ckptMap, setCkptMap] = useState<Record<string, CkptEntry>>({});
   /* Display name of the selected ckpt ('base: checkpoint', same fix as the deploy page): model holds the base name, so the echoed value cannot tell which checkpoint was chosen - override via SearchSelect's display */
-  const [pickedCkpt, setPickedCkpt] = useState('');
+  const [pickedCkpt, setPickedCkpt] = useState<CkptEntry | null>(null);
   const [pluginOptions, setPluginOptions] = useState<SearchOption[]>([]);
 
   const quantOn = quant !== 'none';
   /* Merge only applies when an adapter is actually attached (written when a LoRA ckpt is selected); the switch is auto-disabled for full models */
   const merging = mergeLora && Boolean(adapters.trim());
 
-  /* Model picker (shared by the form and the command preview): single model input - when a local training ckpt matches, it is resolved transparently: a full checkpoint fills model with its path; a LoRA checkpoint gets its training base from lineage.json (model) and the checkpoint path goes into adapters (no input box, shown only in the command preview). Changing model afterwards does not clear adapters. */
+  /* 选择 checkpoint 自动联动基座与 adapter；换成其他基座时解除自动绑定。 */
   const pickModel = (v: string) => {
     const hit = ckptPick(ckptMap, v);
     if (hit) {
       setModel(hit.model);
-      setPickedCkpt(ckptOption(ckptMap[v]).label ?? '');
-      if (hit.adapters) setAdapters(hit.adapters);
+      setPickedCkpt(ckptMap[v]);
+      setAdapters(hit.adapters ?? '');
       return;
     }
-    setPickedCkpt('');
+    if (pickedCkpt && v !== model) setAdapters('');
+    setPickedCkpt(null);
     setModel(v);
   };
 
@@ -111,6 +112,21 @@ export function ExportNewPage() {
         /* Backend unreachable: keep the form empty */
       });
   }, [searchParams]);
+
+  /* Artifact entry: ?model=<checkpoint path> (the train detail page's Export action). The ckpt catalog loads asynchronously, so this re-runs when it arrives to resolve a local checkpoint's base model and LoRA adapter. */
+  useEffect(() => {
+    const preset = searchParams.get('model');
+    if (!preset || prefill || searchParams.get('from')) return;
+    const hit = ckptPick(ckptMap, preset);
+    if (hit) {
+      setModel(hit.model);
+      setPickedCkpt(ckptMap[preset]);
+      setAdapters(hit.adapters ?? '');
+    } else {
+      setModel(preset);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams, ckptMap]);
 
   /* Prefill from the home-page AI create tool: read on mount (reading clears it), missing fields silently ignored. The quant field accepts only none/awq/gptq/bnb; other values are dropped and the page default applies. */
   useEffect(() => {
@@ -189,13 +205,8 @@ export function ExportNewPage() {
         ...(extraArgs.trim() ? { extraArgs: extraArgs.trim() } : {}),
         ...(gpuSel.mode === 'local' && gpuSel.cards.length ? { gpus: gpuSel.cards } : {}),
       });
-      pushRecent({
-        id: `export:${id}`,
-        label: t('exp.taskLabel', { name: adapters.trim() || model.trim().split('/').pop() || model.trim() }),
-        path: `/export/${id}/artifact`,
-      });
       toast.success(t('exp.started'));
-      navigate('/export');
+      navigate('/export/history');
     } catch (e) {
       toast.error(String(e));
     } finally {
@@ -225,6 +236,7 @@ export function ExportNewPage() {
   return (
     <ConfigFormShell
       module={MODULES.export}
+      hideBack
       title={t('exp.newExport')}
       desc={t('exp.desc')}
       preview={preview}
@@ -258,15 +270,7 @@ export function ExportNewPage() {
           content: (
             <FieldStack>
               <Field label={t('exp.baseModel')} hint={t('exp.modelHint')}>
-                <SearchSelect
-                  value={model}
-                  onChange={pickModel}
-                  options={modelOptions}
-                  placeholder="Qwen/Qwen2.5-0.5B-Instruct"
-                  display={pickedCkpt || undefined}
-                  /* Registry has 1000+ entries: no full list on empty input; search results appear after typing (same as the train page) */
-                  searchOnly
-                />
+                <ModelPicker value={pickedCkpt?.path ?? model} onChange={pickModel} groups={sourceModelGroups(modelOptions)} display={pickedCkpt ? ckptOption(pickedCkpt).label : undefined} allowCustom clearable />
               </Field>
               <Field
                 label={t('tn.pluginsLabel')}

@@ -77,6 +77,7 @@ export function ExportDetailPage({ tab }: { tab: 'artifact' | 'log' }) {
   const { settings } = useSettings();
   const navigate = useNavigate();
   const [infos, setInfos] = useState<ExportTaskInfo[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [log, setLog] = useState<string[]>([]);
 
   const refresh = useCallback(async () => {
@@ -85,6 +86,7 @@ export function ExportDetailPage({ tab }: { tab: 'artifact' | 'log' }) {
     } catch {
       /* keep last frame */
     }
+    setLoaded(true);
   }, []);
 
   useEffect(() => {
@@ -197,6 +199,7 @@ export function ExportDetailPage({ tab }: { tab: 'artifact' | 'log' }) {
       <TaskDetailShell
         module={MODULES.export}
         tasks={task ? [task] : []}
+        loading={!loaded}
         onAssistant={() => setAssistantOpen(true)}
         tabs={tabs}
         activeTab={tab}

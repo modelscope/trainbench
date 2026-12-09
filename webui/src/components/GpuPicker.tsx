@@ -1,6 +1,6 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { cn } from 'cn';
 import { NumberInput, SegmentedControl } from '@/components/FormField';
 import { Input } from '@/components/ui/input';
@@ -91,20 +91,41 @@ export function GpuPicker({
   /* The effect runs once, but auto-selection must read the latest mode (the user may have switched to cluster), hence the ref */
   const valueRef = useRef(value);
   valueRef.current = value;
+  /* Callback identity changes every parent render; keep the latest one out of the effect deps so polling is not torn down each keystroke */
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  /* Auto-selection happens once, on the first probe only: later polls must not fight a manual choice */
+  const preselectedRef = useRef(false);
 
-  useEffect(() => {
+  /* One probe = one nvidia-smi call. Extracted so mount, window focus and the slow timer share it: probing only on mount left a card red long after the occupying process had exited (the false 'occupied' report). The busy threshold is deliberately untouched - a wrong threshold hides the real question of who holds the memory. */
+  const probe = useCallback(() => {
     listGpus()
       .then((list) => {
         setGpus(list);
+        if (preselectedRef.current) return;
+        preselectedRef.current = true;
         /* Preselect the first apparently idle GPU; if all are busy, the first one - the user can change it */
         const free = list.find((g) => g.total > 0 && g.used / g.total <= 0.5) ?? list[0];
         if (free && valueRef.current.mode === 'local' && !valueRef.current.cards.length) {
-          onChange({ ...valueRef.current, cards: [free.index] });
+          onChangeRef.current({ ...valueRef.current, cards: [free.index] });
         }
       })
       .catch(() => setGpus([]));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    probe();
+    /* Focus/visibility covers "switch away while a run ends and come back"; the 10s timer covers a page left open during a run. nvidia-smi is a ~50ms spawn, so this is cheap next to the 2s task polls elsewhere */
+    const timer = setInterval(probe, 10_000);
+    const refresh = () => probe();
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [probe]);
 
   const toggle = (index: number) =>
     onChange({

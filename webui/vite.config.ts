@@ -9,10 +9,10 @@ import { join, resolve, sep, dirname, extname, relative, isAbsolute } from 'node
 import { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { readFileSync, writeFileSync, appendFileSync, renameSync, rmSync, statfsSync, mkdirSync, existsSync, readdirSync, statSync, realpathSync, createReadStream, openSync, readSync, closeSync } from 'node:fs';
-import { type ServerResponse } from 'node:http';
+import { type IncomingMessage, type ServerResponse } from 'node:http';
 import { createInterface } from 'node:readline';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { connect, createServer } from 'node:net';
+import { connect, createServer, isIP } from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
 import { createTurnEngine, type TurnEngineHandle } from './server/turnEngine';
 import { currentVisitorKey } from './server/visitorContext';
@@ -132,6 +132,14 @@ function loadTrainbenchSettings(): TrainbenchSettingsFile {
   const msToken = String(saved.msToken ?? '').trim() || String(process.env.MS_TOKEN ?? '').trim();
   const hfToken = String(saved.hfToken ?? '').trim() || String(process.env.HF_TOKEN ?? '').trim();
   return { ...saved, ...(msToken ? { msToken } : {}), ...(hfToken ? { hfToken } : {}) };
+}
+
+/** Pick a copy variant by the UI locale (settings file re-read per call): error bodies, toasts and the
+    [TrainBench] system lines pushed into task logs all follow the interface language (2026-12-09, user call —
+    previously task-log lines were Chinese-only by design). Lines already written to a log stay in the language
+    of their moment: they are records, not live UI. */
+function errMsg(zh: string, en: string): string {
+  return (loadTrainbenchSettings() as { locale?: string }).locale === 'en' ? en : zh;
 }
 
 function saveTrainbenchSettings(next: Record<string, unknown>): void {
@@ -1034,7 +1042,15 @@ async function grepFiles(
   });
 }
 
-async function readJsonBody(req: { on?: any; }): Promise<any> {
+async function readJsonBody(req: { on?: any; headers?: Record<string, string | string[] | undefined> }): Promise<any> {
+  /* CSRF guard: a page on another origin can only send a `text/plain` / form body without a CORS
+   * preflight, and the dev server grants no cross-origin JSON preflight. A browser request (one with an
+   * Origin header) must therefore be JSON; a non-browser caller sends no Origin and is unaffected. */
+  const origin = req.headers?.origin;
+  const contentType = String(req.headers?.['content-type'] ?? '');
+  if (origin && contentType && !contentType.startsWith('application/json')) {
+    throw new Error('cross-origin requests must send application/json');
+  }
   const chunks: Buffer[] = [];
   await new Promise<void>((resolve, reject) => {
     req.on('data', (c: Buffer) => chunks.push(c));
@@ -1171,21 +1187,43 @@ async function waitUntilReady(task: DeployTask & { proc?: ChildProcess }): Promi
   /* Not ready after 15 minutes: mark as failed instead of staying in 'starting' forever; the log names the probed port so the state can be diagnosed. The process is kept so a slow-starting large model can still be judged manually and stopped. */
   if (task.status === 'starting') {
     task.status = 'failed';
-    pushLog(task, `[TrainBench] 端口 ${task.port} 15 分钟内未就绪，部署判为失败；查看上方日志排因，无用则停止任务释放显卡`);
+    pushLog(task, errMsg(`[TrainBench] 端口 ${task.port} 15 分钟内未就绪，部署判为失败；查看上方日志排因，无用则停止任务释放显卡`, `[TrainBench] Port ${task.port} not ready within 15 minutes; deploy judged failed. Check the log above for the cause, or stop the task to free the GPUs`));
   }
 }
 
-/** Registers the deployment in models.json: immediately visible in the chat dropdown and the model management page */
+/** Adapter entry -> the name requests route to, mirroring swift's split_served_name (only a bare name before '=' splits, so a path containing '=' survives) and its adapter-N default for unnamed entries. */
+function adapterServedNames(adapters: string[]): string[] {
+  return adapters.map((item, index) => {
+    const eq = item.indexOf('=');
+    const head = eq > 0 ? item.slice(0, eq) : '';
+    return head && !head.includes('/') && !head.includes('\\') ? head : `adapter-${index + 1}`;
+  });
+}
+
+/** The name requests use for the base weights, mirroring the spawn side: with adapter routing ms-swift names the base after the model basename and keeps the served name on the adapter key, so both stay routable. */
+function publicModelName(task: DeployTask): string {
+  return task.adapters?.length && !task.mergeLora ? task.model.split('/').filter(Boolean).pop()! : task.servedName;
+}
+
+/** Model ids this deployment serves: the base entry plus one per named adapter (v5 routes a request to an adapter by its name, so base and adapter are comparable on one endpoint). merge_lora bakes the adapter into the weights, leaving no adapter name routable. */
+function deployedModelIds(task: DeployTask): string[] {
+  const ids = [publicModelName(task)];
+  if (task.mergeLora) return ids;
+  for (const name of adapterServedNames(task.adapters ?? [])) {
+    if (!ids.includes(name)) ids.push(name);
+  }
+  return ids;
+}
+
+/** Registers the deployment in models.json: immediately visible in the chat dropdown and the model management page. A deployment serving named adapters registers each of them too, so the chat page can compare base and adapter side by side. */
 function registerDeployedModel(task: DeployTask): void {
   try {
-    const models = loadModels().filter((m) => m.id !== task.servedName);
-    models.push({
-      id: task.servedName,
-      baseUrl: `http://127.0.0.1:${task.port}/v1`,
-      apiKey: '',
-      model: task.servedName,
-      note: 'swift 部署',
-    });
+    const ids = deployedModelIds(task);
+    const models = loadModels().filter((m) => !ids.includes(m.id));
+    const baseUrl = `http://127.0.0.1:${task.port}/v1`;
+    for (const id of ids) {
+      models.push({ id, baseUrl, apiKey: '', model: id, note: 'swift 部署' });
+    }
     saveModels(models);
     task.registered = true;
   } catch (e) {
@@ -1196,7 +1234,8 @@ function registerDeployedModel(task: DeployTask): void {
 function unregisterDeployedModel(task: DeployTask): void {
   if (!task.registered) return;
   try {
-    saveModels(loadModels().filter((m) => m.id !== task.servedName));
+    const ids = deployedModelIds(task);
+    saveModels(loadModels().filter((m) => !ids.includes(m.id)));
     task.registered = false;
   } catch {
     /* best effort */
@@ -1391,7 +1430,7 @@ async function runEvalChain(task: EvalTask): Promise<void> {
       proc.stdout?.on('data', onChunk);
       proc.stderr?.on('data', onChunk);
       proc.on('error', (e) => {
-        pushEvalLog(task, `[TrainBench] eval spawn 失败: ${e}`);
+        pushEvalLog(task, errMsg(`[TrainBench] eval spawn 失败: ${e}`, `[TrainBench] eval spawn failed: ${e}`));
         resolvePromise(-1);
       });
       proc.on('exit', (c) => resolvePromise(c ?? -1));
@@ -1399,11 +1438,11 @@ async function runEvalChain(task: EvalTask): Promise<void> {
     task.proc = undefined;
     if (task.status !== 'running') break; /* Stopped: exit comes from kill, do not advance */
     if (code !== 0) {
-      pushEvalLog(task, `[TrainBench] ${item.dataset} 评测失败 (exit ${code})，后续评测集不再执行`);
+      pushEvalLog(task, errMsg(`[TrainBench] ${item.dataset} 评测失败 (exit ${code})，后续评测集不再执行`, `[TrainBench] eval on ${item.dataset} failed (exit ${code}); the remaining datasets are skipped`));
       task.status = 'failed';
       break;
     }
-    pushEvalLog(task, `[TrainBench] ${item.dataset} 完成`);
+    pushEvalLog(task, errMsg(`[TrainBench] ${item.dataset} 完成`, `[TrainBench] eval on ${item.dataset} completed`));
   }
   /* A stop may land between the last dataset's exit and this point: do not overwrite the already-decided terminal state */
   if (task.status === 'running') task.status = 'done';
@@ -1502,7 +1541,7 @@ function runExportTask(task: ExportTask): void {
     buf.toString('utf-8').split('\n').filter(Boolean).forEach((l) => pushExportLog(task, l));
   proc.stdout?.on('data', onChunk);
   proc.stderr?.on('data', onChunk);
-  proc.on('error', (e) => pushExportLog(task, `[TrainBench] export spawn 失败: ${e}`));
+  proc.on('error', (e) => pushExportLog(task, errMsg(`[TrainBench] export spawn 失败: ${e}`, `[TrainBench] export spawn failed: ${e}`)));
   proc.on('exit', (code) => {
     task.proc = undefined;
     /* Exit caused by a stop (SIGTERM) is not a failure */
@@ -1513,7 +1552,7 @@ function runExportTask(task: ExportTask): void {
     }
     if (code === 0) {
       task.status = 'done';
-      pushExportLog(task, '[TrainBench] 导出完成');
+      pushExportLog(task, errMsg('[TrainBench] 导出完成', '[TrainBench] Export completed'));
       try {
         task.artifacts = readdirSync(task.outputDir)
           .filter((f) => f !== 'output.log')
@@ -1527,7 +1566,7 @@ function runExportTask(task: ExportTask): void {
       }
     } else {
       task.status = 'failed';
-      pushExportLog(task, `[TrainBench] 导出失败 (exit ${code ?? -1})`);
+      pushExportLog(task, errMsg(`[TrainBench] 导出失败 (exit ${code ?? -1})`, `[TrainBench] Export failed (exit ${code ?? -1})`));
     }
     const { proc: _proc, log: _log, ...exportSnapshot } = task;
     recordHistory('export', exportSnapshot as Record<string, unknown>);
@@ -1543,6 +1582,37 @@ interface TrainMetric {
   epoch?: number;
   /* Algorithm-specific metrics (reward, rewards/margins, etc.): keys match the metric names in log lines */
   extra?: Record<string, number>;
+}
+
+/* Metrics bound: a long run logs tens of thousands of steps, so memory and the 2s poll payload would grow without limit. Decimating keeps the whole step range (the x axis still starts at the first logged step) by keeping each bucket's lowest and highest loss, so spikes survive - an even sample would flatten them. */
+const METRICS_KEEP = 4000;
+const METRICS_WIRE = 2000;
+
+function decimateMetrics(metrics: TrainMetric[], limit: number): TrainMetric[] {
+  if (metrics.length <= limit) return metrics;
+  const buckets = Math.max(1, Math.floor((limit - 2) / 2));
+  const size = metrics.length / buckets;
+  /* The first and last points are pinned: the head is where the x axis starts, the tail is the current step and the dot drawn at the curve's end */
+  const out: TrainMetric[] = [metrics[0]];
+  for (let b = 0; b < buckets; b += 1) {
+    const from = Math.floor(b * size);
+    const to = Math.min(metrics.length, Math.floor((b + 1) * size));
+    if (from >= to) continue;
+    let lo = from;
+    let hi = from;
+    for (let i = from + 1; i < to; i += 1) {
+      const v = metrics[i].loss ?? Number.NEGATIVE_INFINITY;
+      if (v < (metrics[lo].loss ?? Number.NEGATIVE_INFINITY)) lo = i;
+      if (v > (metrics[hi].loss ?? Number.NEGATIVE_INFINITY)) hi = i;
+    }
+    const first = Math.min(lo, hi);
+    const second = Math.max(lo, hi);
+    if (metrics[first] !== metrics[0]) out.push(metrics[first]);
+    if (second !== first && metrics[second] !== metrics[0]) out.push(metrics[second]);
+  }
+  const last = metrics[metrics.length - 1];
+  if (out[out.length - 1] !== last) out.push(last);
+  return out;
 }
 
 interface TrainTask {
@@ -1589,13 +1659,25 @@ interface TrainTask {
   /** Progress (tqdm frames) and metrics (loss lines) parsed from the training log */
   step?: number;
   totalSteps?: number;
+  /** Wall-clock progress from v5's step-line suffix ('elapsed=0:53:41  eta=0:10:00') */
+  elapsed?: string;
+  eta?: string;
+  /** Rollout aggregates v5 prints once per iteration, waiting for the step line they belong to */
+  pendingIteration?: Record<string, number>;
   metrics: TrainMetric[];
   proc?: ChildProcess;
 }
 
-/** Activity timestamp (same format as startedAt; ISO strings sort chronologically as strings) */
+/** Wall-clock stamp in the machine's local timezone (CST on this host), 'YYYY-MM-DD HH:mm:ss'. Deliberately matches the run-directory names (v0-...), log lines and file mtimes so every surface shares one clock; the previous toISOString() form stored UTC and the UI showed a time 8h off from local. Naive local strings still sort chronologically as strings. */
+function localStamp(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+/** Activity timestamp (same format as startedAt; naive local strings sort chronologically as strings) */
 function touchStamp(): string {
-  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+  return localStamp();
 }
 
 const trainTasks = new Map<string, TrainTask>();
@@ -1675,7 +1757,7 @@ function syncTrainMetricsFile(task: TrainTask): void {
       }
     }
     if (metrics.length) {
-      task.metrics = metrics.slice(-500);
+      task.metrics = decimateMetrics(metrics, METRICS_KEEP);
       task.step = metrics[metrics.length - 1].step;
     }
   } catch {
@@ -1716,18 +1798,37 @@ function pushTrainLog(task: TrainTask, line: string): void {
     const rid = remoteRunIdFromLine(line);
     if (rid) task.remoteRunId = rid;
   }
-  /* The authoritative progress lines are swift.dev's own logger lines, e.g. [INFO:swift.dev] step 3  loss=2.2546  lr=5.000000e-05  grad_norm=11.3125  reward=0.0312 (the step 3/100 form with a total is also supported; algorithm-specific metrics such as DPO's rewards/margins=0.8541 or rewards/accuracies=85.0% may appear). tqdm frames must not be parsed: the log mixes in loading bars like 'Loading weights: 100%|...| 290/290' that would be mistaken for training progress. Parsing has two layers: step/loss/grad_norm/lr go to fixed fields (compatible with the historical frontend contract), and every other key=value goes to extra, so new training-side metrics plot automatically without the frontend maintaining an algorithm list. */
+  /* The authoritative progress lines are swift.dev's own logger lines, e.g. [INFO:swift.dev] step 3  loss=2.2546  lr=5.000000e-05  grad_norm=11.3125  reward=0.0312 (the step 3/100 form with a total is also supported; algorithm-specific metrics such as DPO's rewards/margins=0.8541 or rewards/accuracies=85.0% may appear). tqdm frames must not be parsed: the log mixes in loading bars like 'Loading weights: 100%|...| 290/290' that would be mistaken for training progress. Parsing has two layers: step/loss/grad_norm/lr go to fixed fields (compatible with the historical frontend contract), and every other key=value goes to extra, so new training-side metrics plot automatically without the frontend maintaining an algorithm list.
+     v5 appends a position suffix to every step line: '  [250/250]  elapsed=0:53:41  s/it=12.88  eta=0:10:00'. The total lives only there (metrics.jsonl carries no total_steps), so an unparsed suffix is what left the progress bar at '250 / 0'. The suffix keys are not metrics and must stay out of extra.
+     v5 also prints rollout aggregates once per iteration instead of on every step line ('iteration 3  adv=...  reward=...'): they belong to the steps that follow, so they are held until the next step line. */
   const m = line.match(/step (\d+)(?:\/(\d+))?/);
+  const position = line.match(/\[(\d+)\/(\d+)\]/);
+  const kv = /([A-Za-z_][\w/.\-]*)=([\d.]+(?:[eE][+-]?\d+)?)%?/g;
+  if (line.includes('swift.dev') && !m && /^iteration \d+/.test(line.replace(/^\[[^\]]*\]\s*/, ''))) {
+    /* Iteration-level aggregates: no step of their own, so they wait for the step line they describe */
+    const held: Record<string, number> = {};
+    for (const pair of line.matchAll(kv)) {
+      const value = Number(pair[2]);
+      if (Number.isFinite(value)) held[pair[1]] = value;
+    }
+    task.pendingIteration = held;
+    return;
+  }
   if (m && line.includes('swift.dev')) {
     task.step = Number(m[1]);
-    if (m[2]) task.totalSteps = Number(m[2]);
+    const total = position ? Number(position[2]) : m[2] ? Number(m[2]) : 0;
+    if (total > 0) task.totalSteps = total;
     /* When max_steps is set explicitly the total is that value (in epoch mode the log has no total, so the progress bar shows no percentage) */
     if (!task.totalSteps && typeof task.params.max_steps === 'number' && task.params.max_steps > 0) {
       task.totalSteps = task.params.max_steps;
     }
+    const elapsed = line.match(/\belapsed=([\d:]+)/)?.[1];
+    const eta = line.match(/\beta=([\d:]+)/)?.[1];
+    if (elapsed) task.elapsed = elapsed;
+    if (eta) task.eta = eta;
     /* Any key=value in the line: keys may contain slashes/underscores/alphanumerics; values may be scientific notation or percentages (85.0%). */
-    const extra: Record<string, number> = {};
-    const kv = /([A-Za-z_][\w/.\-]*)=([\d.]+(?:[eE][+-]?\d+)?)%?/g;
+    const extra: Record<string, number> = { ...(task.pendingIteration ?? {}) };
+    task.pendingIteration = undefined;
     let loss: number | undefined;
     let gradNorm: number | undefined;
     let lr: number | undefined;
@@ -1738,7 +1839,7 @@ function pushTrainLog(task: TrainTask, line: string): void {
       if (key === 'loss') loss = value;
       else if (key === 'grad_norm') gradNorm = value;
       else if (key === 'lr') lr = value;
-      else extra[key] = value;
+      else if (key !== 'elapsed' && key !== 's/it' && key !== 'eta') extra[key] = value;
     }
     if (loss !== undefined) {
       task.metrics.push({
@@ -1748,14 +1849,19 @@ function pushTrainLog(task: TrainTask, line: string): void {
         ...(lr !== undefined ? { lr } : {}),
         ...(Object.keys(extra).length ? { extra } : {}),
       });
-      if (task.metrics.length > 500) task.metrics.splice(0, task.metrics.length - 500);
+      if (task.metrics.length > METRICS_KEEP) task.metrics = decimateMetrics(task.metrics, METRICS_KEEP / 2);
     }
   }
 }
 
 function publicTrainTask(t: TrainTask) {
   const p = publicOf(t);
-  return { ...p, params: maskTrainParams(p.params), args: maskTrainArgs(p.args) };
+  return {
+    ...p,
+    metrics: decimateMetrics(p.metrics ?? [], METRICS_WIRE),
+    params: maskTrainParams(p.params),
+    args: maskTrainArgs(p.args),
+  };
 }
 
 /* Checkpoint lineage (~/.trainbench/train/<id>/lineage.json, written only by TrainBench): records the origin at creation (base/datasets/knobs/parent task) and appends the produced checkpoint list at terminal state. The agent reads it through list_checkpoints, so a checkpoint's origin and resumability do not have to be guessed by browsing directories. */
@@ -1813,7 +1919,7 @@ function writeTrainLineage(task: TrainTask): void {
         }
       : {}),
     checkpoints,
-    updatedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+    updatedAt: localStamp(),
   };
   try {
     const dir = dirname(trainLineageFile(task.outputDir));
@@ -1883,7 +1989,10 @@ function effectiveRemoteEndpoint(
   if (task.params.mode !== 'remote') return null;
   const pref = remoteEndpointPref();
   /* Trailing slash is stripped at the source: argv injection (twinkle_client does not strip it and would produce //api/v1), lineage and fetch all share this value */
-  const baseUrl = (String(task.params.server_base_url ?? '').trim() || pref.baseUrl || twinkleDefaultBase()).replace(/\/+$/, '');
+  /* Visitors never choose the endpoint: expo keeps the machine's configured gateway, so a task-level
+   * base URL cannot aim the machine credential (or a visitor token) at an arbitrary host. */
+  const ownBase = launchMode() === 'expo' ? '' : String(task.params.server_base_url ?? '').trim();
+  const baseUrl = (ownBase || pref.baseUrl || twinkleDefaultBase()).replace(/\/+$/, '');
   /* '***' is the persisted/display mask, never a credential: treat it as absent so a masked
      value copied back into a new task falls through to the preference injection chain. */
   const rawKey = String(task.params.server_api_key ?? '').trim();
@@ -2106,7 +2215,7 @@ function runTrainTask(task: TrainTask): void {
       .forEach((l) => pushTrainLog(task, l));
   proc.stdout?.on('data', onChunk);
   proc.stderr?.on('data', onChunk);
-  proc.on('error', (e) => pushTrainLog(task, `[TrainBench] train spawn 失败: ${e}`));
+  proc.on('error', (e) => pushTrainLog(task, errMsg(`[TrainBench] train spawn 失败: ${e}`, `[TrainBench] train spawn failed: ${e}`)));
   proc.on('exit', (code) => {
     task.proc = undefined;
     /* The exit code is persisted before the status flip (same convention as script tasks): if TrainBench restarts between the two steps, adoption/liveness checks read exit_code for the terminal state without depending on this callback completing. */
@@ -2124,10 +2233,10 @@ function runTrainTask(task: TrainTask): void {
     }
     if (code === 0) {
       task.status = 'done';
-      pushTrainLog(task, '[TrainBench] 训练完成');
+      pushTrainLog(task, errMsg('[TrainBench] 训练完成', '[TrainBench] Training completed'));
     } else {
       task.status = 'failed';
-      pushTrainLog(task, `[TrainBench] 训练失败 (exit ${code ?? -1})`);
+      pushTrainLog(task, errMsg(`[TrainBench] 训练失败 (exit ${code ?? -1})`, `[TrainBench] Training failed (exit ${code ?? -1})`));
     }
     /* On terminal state, appends the produced checkpoint list to the lineage (used for resume) */
     writeTrainLineage(task);
@@ -2187,7 +2296,7 @@ function writeScriptMeta(task: ScriptTask): void {
     ...(task.conv ? { conv: task.conv } : {}),
     ...(task.modelId ? { modelId: task.modelId } : {}),
     ...(task.researchId ? { researchId: task.researchId } : {}),
-    ...(task.saved ? { saved: true } : {}),
+    ...(task.saved !== undefined ? { saved: task.saved } : {}),
     ...(task.purpose ? { purpose: task.purpose } : {}),
     ...(task.pid ? { pid: task.pid } : {}),
     wakeDelivered: scriptWakeDelivered.get(task.id) ?? false,
@@ -2417,7 +2526,7 @@ function isIdlePrewarm(s: WorkflowSession): boolean {
 function releasePrewarm(s: WorkflowSession, reason: string): void {
   sendSessionCommand(s, { op: 'release' });
   s.state = 'released';
-  handleSessionLine(s, `[TrainBench] 预热会话 ${s.id} ${reason}，已释放`);
+  handleSessionLine(s, errMsg(`[TrainBench] 预热会话 ${s.id} ${reason}，已释放`, `[TrainBench] Prewarm session ${s.id} ${reason}; released`));
 }
 
 /* Auto-yield: if a requested GPU hosts a prewarmed session that never ran, release it instead of returning 409 - prewarm only saves a cold start and must not block a real job on the same GPU. After release it no longer counts as occupied (workflowSessionAlive is false), so the conflict check below passes. */
@@ -2425,7 +2534,7 @@ function releaseIdlePrewarmsOn(gpus: number[]): void {
   for (const s of workflowSessions.values()) {
     if (!isIdlePrewarm(s)) continue;
     if (!declaredCards(s.resource)?.some((g) => gpus.includes(g))) continue;
-    releasePrewarm(s, `声明的卡被其他作业申请（卡 ${gpus.join('、')}）`);
+    releasePrewarm(s, errMsg(`声明的卡被其他作业申请（卡 ${gpus.join('、')}）`, `declared cards taken by another job (cards ${gpus.join(', ')})`));
   }
 }
 
@@ -2484,7 +2593,7 @@ function recordHistory(kind: HistoryEntry['kind'], snapshot: Record<string, unkn
     })();
     /* Remove the old entry with the same task id and type first: the stop path (DELETE) and the exit callback each record once */
     const deduped = entries.filter((e) => !(e.kind === kind && e.snapshot.id === snapshot.id));
-    deduped.unshift({ kind, endedAt: new Date().toISOString().slice(0, 19).replace('T', ' '), snapshot });
+    deduped.unshift({ kind, endedAt: localStamp(), snapshot });
     const capped = deduped.slice(0, HISTORY_CAP);
     const tmp = `${historyFile()}.tmp`;
     writeFileSync(tmp, JSON.stringify(capped));
@@ -2494,11 +2603,32 @@ function recordHistory(kind: HistoryEntry['kind'], snapshot: Record<string, unkn
   }
 }
 
-/* Saved-flag toggle (script panel checkbox on the research detail page): write meta and the history snapshot together - restart recovery of final-state tasks replays history, so changing only memory + meta would lose the saved flag on restart. */
+/** Remove one task's entry from the history index (list-record delete): read-modify-atomic-write, same shape as recordHistory. Unknown id = no-op (idempotent delete). */
+function removeHistory(kind: HistoryEntry['kind'], id: string): void {
+  try {
+    const entries: HistoryEntry[] = (() => {
+      try {
+        const raw = JSON.parse(readFileSync(historyFile(), 'utf-8')) as HistoryEntry[];
+        return Array.isArray(raw) ? raw : [];
+      } catch {
+        return [];
+      }
+    })();
+    const filtered = entries.filter((e) => !(e.kind === kind && e.snapshot.id === id));
+    if (filtered.length === entries.length) return;
+    const tmp = `${historyFile()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(filtered));
+    renameSync(tmp, historyFile());
+  } catch {
+    /* History write failure does not affect the in-memory state */
+  }
+}
+
+/* Saved-flag toggle (script panel checkbox on the research detail page, and the row delete action on the list): write meta and the history snapshot together - restart recovery of final-state tasks replays history, so changing only memory + meta would lose the saved flag on restart. saved must round-trip all three values: true = kept (TTL exempt), undefined = never touched, false = explicitly deleted by the user — the list filter distinguishes undefined from false for manual (conv-less) tasks, so a delete that only left undefined would make the row reappear. */
 function updateScriptSaved(id: string, saved: boolean): void {
   const task = scriptTasks.get(id);
   if (!task) return;
-  task.saved = saved || undefined;
+  task.saved = saved;
   writeScriptMeta(task);
   try {
     const entries: HistoryEntry[] = (() => {
@@ -2511,7 +2641,7 @@ function updateScriptSaved(id: string, saved: boolean): void {
     })();
     const hit = entries.find((e) => e.kind === 'script' && e.snapshot.id === id);
     if (!hit) return;
-    hit.snapshot = { ...hit.snapshot, saved: saved || undefined };
+    hit.snapshot = { ...hit.snapshot, saved };
     /* JSON.stringify drops undefined keys = removal from the snapshot; atomic write same as recordHistory */
     const tmp = `${historyFile()}.tmp`;
     writeFileSync(tmp, JSON.stringify(entries));
@@ -2521,7 +2651,7 @@ function updateScriptSaved(id: string, saved: boolean): void {
   }
 }
 
-/* TTL cleanup of unsaved script entries (saved = exempt): script tasks still unsaved SCRIPT_TTL_DAYS after their final state are deleted together with their task directory (output.log and other run leftovers) and the workspace source file - one-off glue scripts are not worth keeping forever. Source files are judged per script path (one path may be referenced by several tasks; reruns create new tasks): delete only when every referencing task has expired unsaved and nothing references it anymore (neither retained history entries nor in-memory live tasks such as adopted running tasks that are not in history). The same guards as POST /api/scripts apply (confineWorkspace + physical path checks), so only real files inside the workspace can be removed. Saved tasks and their scripts are kept forever; running entries are exempt (the TTL refreshes when the final state is re-registered after adoption); non-savable forms such as sh expire naturally. endedAt comes from toISOString() (UTC); parsing appends 'Z'. Missing fields or parse failures are conservatively skipped. */
+/* TTL cleanup of unsaved script entries (saved = exempt): script tasks still unsaved SCRIPT_TTL_DAYS after their final state are deleted together with their task directory (output.log and other run leftovers) and the workspace source file - one-off glue scripts are not worth keeping forever. Source files are judged per script path (one path may be referenced by several tasks; reruns create new tasks): delete only when every referencing task has expired unsaved and nothing references it anymore (neither retained history entries nor in-memory live tasks such as adopted running tasks that are not in history). The same guards as POST /api/scripts apply (confineWorkspace + physical path checks), so only real files inside the workspace can be removed. Saved tasks and their scripts are kept forever; running entries are exempt (the TTL refreshes when the final state is re-registered after adoption); non-savable forms such as sh expire naturally. endedAt comes from localStamp() (machine-local naive); parsing without a suffix interprets it in the same timezone. Missing fields or parse failures are conservatively skipped. */
 const SCRIPT_TTL_DAYS = 7;
 const SCRIPT_TTL_MS = SCRIPT_TTL_DAYS * 24 * 60 * 60 * 1000;
 
@@ -2545,7 +2675,8 @@ function pruneScriptHistory(): void {
       if (script) keptScripts.add(script);
       return true;
     }
-    const ended = Date.parse(`${String(e.endedAt ?? '').replace(' ', 'T')}Z`);
+    /* No 'Z': endedAt is a machine-local naive stamp (localStamp); suffixing would shift it 8h */
+    const ended = Date.parse(String(e.endedAt ?? '').replace(' ', 'T'));
     if (!Number.isFinite(ended) || ended > cutoff) {
       if (script) keptScripts.add(script);
       return true;
@@ -2815,7 +2946,7 @@ function runScriptTask(task: ScriptTask, abs: string): void {
   /* Second write adds pid (spawn had not returned at the directory-creating first write): adoption liveness checks and the wakeup pin column both depend on it */
   writeScriptMeta(task);
   pushScriptLog(task, `$ ${[cmd, ...interpreterArgs.filter((a) => a !== abs)].join(' ')} ${task.script}${task.args.length ? ` ${task.args.join(' ')}` : ''}`);
-  proc.on('error', (e) => pushScriptLog(task, `[TrainBench] script spawn 失败: ${e}`));
+  proc.on('error', (e) => pushScriptLog(task, errMsg(`[TrainBench] script spawn 失败: ${e}`, `[TrainBench] script spawn failed: ${e}`)));
   proc.on('exit', (code) => {
     task.proc = undefined;
     /* An exit triggered by stop (SIGTERM) is not a failure */
@@ -2827,10 +2958,10 @@ function runScriptTask(task: ScriptTask, abs: string): void {
     }
     if (code === 0) {
       task.status = 'done';
-      pushScriptLog(task, '[TrainBench] 脚本执行完成');
+      pushScriptLog(task, errMsg('[TrainBench] 脚本执行完成', '[TrainBench] Script completed'));
     } else {
       task.status = 'failed';
-      pushScriptLog(task, `[TrainBench] 脚本失败 (exit ${code ?? -1})`);
+      pushScriptLog(task, errMsg(`[TrainBench] 脚本失败 (exit ${code ?? -1})`, `[TrainBench] Script failed (exit ${code ?? -1})`));
     }
     /* Persist the exit code before pushing the wakeup: if a crash happens between the two steps, adoption re-pushes (wakeDelivered is still false) */
     try {
@@ -2907,12 +3038,12 @@ function adoptOrphanScriptTasks(): void {
       ...(typeof meta.conv === 'string' && meta.conv ? { conv: meta.conv } : {}),
       ...(typeof meta.modelId === 'string' && meta.modelId ? { modelId: meta.modelId } : {}),
       ...(typeof meta.researchId === 'string' && meta.researchId ? { researchId: meta.researchId } : {}),
-      ...(meta.saved === true ? { saved: true } : {}),
+      ...(meta.saved !== undefined ? { saved: meta.saved } : {}),
       ...(typeof meta.purpose === 'string' && meta.purpose ? { purpose: meta.purpose } : {}),
       ...(typeof meta.pid === 'number' ? { pid: meta.pid } : {}),
     };
     if (status === 'running' && alive) {
-      const adopted = '[TrainBench] 脚本在 TrainBench 重启后仍在运行，已重新纳入管理';
+      const adopted = errMsg('[TrainBench] 脚本在 TrainBench 重启后仍在运行，已重新纳入管理', '[TrainBench] Script still running after the TrainBench restart; re-adopted');
       task.log.unshift(adopted);
       /* The hint line is also appended to the file: GET log reads the file (script output is written by the OS), so memory-only would be invisible */
       try {
@@ -3159,7 +3290,7 @@ function scriptSaveReminder(sessionId: string): string {
 }
 
 function researchNow(): string {
-  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+  return localStamp();
 }
 
 function pushResearchEvent(id: string, kind: string, text: string): Promise<void> {
@@ -3790,7 +3921,10 @@ async function adoptOrphanTrainTasks(): Promise<void> {
     if (apiKey) params.server_api_key = apiKey;
     const log = [
       ...readTaskLogTail(dirname(outputDir)),
-      '[TrainBench] 训练进程在 TrainBench 重启后仍在运行，已重新纳入管理（参数从其命令行还原）',
+      errMsg(
+        '[TrainBench] 训练进程在 TrainBench 重启后仍在运行，已重新纳入管理（参数从其命令行还原）',
+        '[TrainBench] Training process still running after the TrainBench restart; re-adopted (args restored from its command line)',
+      ),
     ];
     const task: TrainTask = {
       id,
@@ -3846,10 +3980,10 @@ function adoptTrainTick(): void {
     invalidateRemoteLoras();
     if (exitCode === 0) {
       task.status = 'done';
-      pushTrainLog(task, '[TrainBench] 训练完成');
+      pushTrainLog(task, errMsg('[TrainBench] 训练完成', '[TrainBench] Training completed'));
     } else {
       task.status = 'failed';
-      pushTrainLog(task, `[TrainBench] 训练失败 (exit ${exitCode !== undefined ? exitCode : '未知（TrainBench 重启期间退出）'})`);
+      pushTrainLog(task, errMsg(`[TrainBench] 训练失败 (exit ${exitCode !== undefined ? exitCode : '未知（TrainBench 重启期间退出）'})`, `[TrainBench] Training failed (exit ${exitCode !== undefined ? exitCode : 'unknown - exited during the TrainBench restart'})`));
     }
     writeTrainLineage(task);
   }
@@ -4080,7 +4214,12 @@ async function adoptOrphanDeploys(): Promise<void> {
       port,
       status: 'running',
       startedAt: 'TrainBench 重启前',
-      log: ['[TrainBench] 部署进程在 TrainBench 重启后仍在运行，已重新纳入管理（参数从其命令行还原）'],
+      log: [
+        errMsg(
+          '[TrainBench] 部署进程在 TrainBench 重启后仍在运行，已重新纳入管理（参数从其命令行还原）',
+          '[TrainBench] Deploy process still running after the TrainBench restart; re-adopted (args restored from its command line)',
+        ),
+      ],
       registered: true,
       ...(adapters.length ? { adapters } : {}),
       ...(found ? { pid: found.pid } : {}),
@@ -4228,7 +4367,7 @@ function readSkillDocFile(
   offset?: number,
   limit?: number,
 ): { content: string; offset: number; lines: number; reachedEnd: boolean } | null {
-  if (!skill || !file || !file.endsWith('.md')) return null;
+  if (!skill || !/^[A-Za-z0-9_-]+$/.test(skill) || !file || !file.endsWith('.md')) return null;
   const root = dirname(fileURLToPath(import.meta.url));
   const bases = [swiftSkillsRoot(), join(root, 'public', 'skills', hubSkillGroup())];
   for (const base of bases) {
@@ -4257,6 +4396,19 @@ function swiftApiPlugin(): Plugin {
     configureServer(server) {
       /* The single-instance lock comes before everything: the single-writer file surface must not let two TrainBench instances step on each other */
       acquireTrainbenchLock(server);
+      /* Client allowlist: refuse requests from addresses outside TRAINBENCH_ALLOWED_HOSTS */
+      server.middlewares.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
+        if (clientMayConnect(req)) return next();
+        res.statusCode = 403;
+        res.end('TrainBench: this client is not in TRAINBENCH_ALLOWED_HOSTS.');
+      });
+      const listenHost = server.config.server.host;
+      if (!isLoopbackListen(listenHost) && !(allowedClients.length > 0 && !anyoneMayConnect)) {
+        console.warn(
+          `[trainbench] listening on ${listenHost === true ? 'all interfaces' : listenHost}: anyone who can reach this port can use ` +
+            'TrainBench (there is no login). Set TRAINBENCH_ALLOWED_HOSTS to the client IPs that may connect.',
+        );
+      }
       /* One-time move of the single-file research ledger into the per-owner directory */
       migrateLegacyResearch();
       /* Loopback calls made by agent tools carry the token of the turn that is running: the fetch wrapper reads the AsyncLocalStorage store and attaches it to requests aimed at this server only (a visitor's token never reaches a third-party endpoint). Installed once per process - a vite config restart reruns configureServer. */
@@ -4447,7 +4599,7 @@ function swiftApiPlugin(): Plugin {
             if (!key) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式需要访客令牌（x-swift-api-key）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoTokenRequired') }));
               return;
             }
             const owner = researchOwnerOf(key);
@@ -4459,13 +4611,13 @@ function swiftApiPlugin(): Plugin {
               if (!id || !body.baseUrl || !body.model) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: 'id / baseUrl / model 必填' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvModelConnRequired') }));
                 return;
               }
               if (machine.some((m) => m.id === id)) {
                 res.statusCode = 409;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: `连接名 ${id} 已被运行机器上的配置占用，请换一个名字` }));
+                res.end(JSON.stringify({ error: tStatic('api.srvModelIdTaken', { id }) }));
                 return;
               }
               const prev = mine.find((m) => m.id === id);
@@ -4488,7 +4640,7 @@ function swiftApiPlugin(): Plugin {
             if (machine.some((m) => m.id === id)) {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式不修改运行机器上的模型配置' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoNoModelConfigChange') }));
               return;
             }
             if (!mine.some((m) => m.id === id)) {
@@ -4506,7 +4658,7 @@ function swiftApiPlugin(): Plugin {
             const body = (await readJsonBody(req)) as StoredModel;
             if (!body.id || !body.baseUrl || !body.model) {
               res.statusCode = 400;
-              res.end(JSON.stringify({ error: 'id / baseUrl / model 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvModelConnRequired') }));
               return;
             }
             const models = loadModels();
@@ -4545,7 +4697,7 @@ function swiftApiPlugin(): Plugin {
                 res.statusCode = 409;
                 res.setHeader('Content-Type', 'application/json');
                 res.end(JSON.stringify({
-                  error: '该模型是活部署：请先在部署页停止，再删除登记（直接删除会让进程脱离管理、继续占用 GPU）',
+                  error: tStatic('api.srvLiveDeployDelete'),
                 }));
                 return;
               }
@@ -4626,7 +4778,7 @@ function swiftApiPlugin(): Plugin {
             if (launchMode() === 'expo') {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式不保存配置到运行机器' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveConfig') }));
               return;
             }
             const body = (await readJsonBody(req)) as { path?: string };
@@ -4634,20 +4786,20 @@ function swiftApiPlugin(): Plugin {
             if (!raw) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'path 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPathRequired') }));
               return;
             }
             const abs = resolve(raw);
             if (abs === sep) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '不能登记文件系统根目录' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvRootIsFsRoot') }));
               return;
             }
             if (!existsSync(abs) || !statSync(abs).isDirectory()) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `目录不存在: ${abs}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPathNotFound', { path: abs }) }));
               return;
             }
             const roots = loadDataRoots();
@@ -4680,7 +4832,7 @@ function swiftApiPlugin(): Plugin {
           if (launchMode() === 'expo' && (req.method === 'POST' || req.method === 'DELETE')) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不允许在运行机器上执行任务' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoLocalTask') }));
             return;
           }
           const url = new URL(req.url ?? '/', 'http://local');
@@ -4755,7 +4907,7 @@ function swiftApiPlugin(): Plugin {
               engine,
               port,
               status: 'starting',
-              startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+              startedAt: localStamp(),
               log: [],
               registered: false,
               ...(gpus?.length ? { gpus } : {}),
@@ -4770,11 +4922,19 @@ function swiftApiPlugin(): Plugin {
               ...(extraArgs.length ? { extraArgs: String(body.extraArgs).trim() } : {}),
             };
             deployTasks.set(id, task);
+            /* ms-swift names the public model after --served_model_name (or the model basename
+               when absent) and rejects an adapter whose key equals that name ("Adapter names
+               conflict with base models"). With adapter routing the public name therefore falls
+               back to the base model's basename, while the served name stays on the adapter key;
+               the gateway routes both ({model_name: adapter, base_model: public_name}), which is
+               what the chat/compare flow expects. Merged deployments have no routing entries, so
+               the served name keeps applying to the merged weights. */
+            const publicName = adapters.length && !mergeLora ? model.split('/').filter(Boolean).pop()! : servedName;
             const spawnArgs = [
               '-m', 'swift.dev.cli.deploy',
               '--model', model,
               '--infer_backend', engine,
-              '--served_model_name', servedName,
+              '--served_model_name', publicName,
               /* Multiple adapters produce multiple values (HfArgumentParser nargs); name=path syntax is parsed uniformly by the config layer */
               ...(adapters.length ? ['--adapters', ...adapters] : []),
               /* Merge a single adapter into the weights: merged at startup, requests skip adapter routing */
@@ -4814,7 +4974,7 @@ function swiftApiPlugin(): Plugin {
             proc.stderr?.on('data', onChunk);
             /* A spawn failure (e.g. a stale interpreter path) emits only error + close, not exit - the other four executors have this; without it on deploy the error becomes an uncaught exception that crashes the dev server and kills supervision of all running tasks with it. */
             proc.on('error', (e) => {
-              pushLog(task, `[TrainBench] deploy spawn 失败: ${e}`);
+              pushLog(task, errMsg(`[TrainBench] deploy spawn 失败: ${e}`, `[TrainBench] deploy spawn failed: ${e}`));
               task.status = 'failed';
               const { proc: _p, log: _l, ...snap } = task;
               recordHistory('deploy', snap as Record<string, unknown>);
@@ -4959,14 +5119,14 @@ function swiftApiPlugin(): Plugin {
             if (local && !local.model) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '本地直评需要 local.model（底座模型）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvLocalEvalNeedsBase') }));
               return;
             }
             /* Exhibition mode: a local direct eval would occupy this machine's GPUs */
             if (launchMode() === 'expo' && local) {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式不支持本机直评（会占用运行机器的显卡）：请用远端网关形态 remote: { baseUrl, model, adapterUri }' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoNoLocalEval') }));
               return;
             }
             const remote = remoteBody
@@ -4980,14 +5140,14 @@ function swiftApiPlugin(): Plugin {
             if (remote && (!remote.baseUrl || !remote.model)) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '远端网关评测需要 remote.baseUrl 与 remote.model' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvRemoteEvalNeedsTarget') }));
               return;
             }
             const config = local || remote ? undefined : resolveModel(String(body.modelId), visitorKey(req));
             if (!local && !remote && !config) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `未配置的模型: ${body.modelId}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvModelNotRegistered', { id: body.modelId }) }));
               return;
             }
             const items = (Array.isArray(body.items) ? body.items : [])
@@ -5003,7 +5163,7 @@ function swiftApiPlugin(): Plugin {
             if (!items.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '至少选择一个评测集' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNoDatasetSelected') }));
               return;
             }
                         /* Local direct eval is a GPU-occupying job (api mode hits a remote endpoint): it goes through the same GPU slot/disk guard as training/export/deploy, so manual submits cannot collide with a running training. */
@@ -5025,7 +5185,7 @@ function swiftApiPlugin(): Plugin {
               items,
               current: 0,
               status: 'starting',
-              startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+              startedAt: localStamp(),
               log: [],
               outputDir: join(dir, 'output'),
               resultJsonl: join(dir, 'results.jsonl'),
@@ -5094,7 +5254,7 @@ function swiftApiPlugin(): Plugin {
             if (task.status === 'starting' || task.status === 'running') {
               task.status = 'stopped';
               task.proc?.kill('SIGTERM');
-              pushEvalLog(task, '[TrainBench] 用户停止评测');
+              pushEvalLog(task, errMsg('[TrainBench] 用户停止评测', '[TrainBench] Eval stopped by user'));
             }
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ ok: true }));
@@ -5117,7 +5277,7 @@ function swiftApiPlugin(): Plugin {
           if (launchMode() === 'expo' && (req.method === 'POST' || req.method === 'DELETE')) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不允许在运行机器上执行任务' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoLocalTask') }));
             return;
           }
           const url = new URL(req.url ?? '/', 'http://local');
@@ -5175,31 +5335,31 @@ function swiftApiPlugin(): Plugin {
             if (!model) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '底座模型必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvBaseModelRequired') }));
               return;
             }
             if (!mergeLora && !quantMethod && !pushToHub) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '至少选择一个导出操作（合并 / 量化 / 推送）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNoExportOpSelected') }));
               return;
             }
             if (mergeLora && !adapters) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '合并 LoRA 需要填 adapter（训练 checkpoint）路径' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvMergeNeedsAdapter') }));
               return;
             }
             if ((quantMethod === 'awq' || quantMethod === 'gptq') && !calibDataset) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `${quantMethod} 量化需要校准数据集` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvQuantNeedsDataset', { method: quantMethod }) }));
               return;
             }
             if (pushToHub && !hubModelId) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '推送 Hub 需要填 hub_model_id' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPushNeedsHubId') }));
               return;
             }
             const id = `export-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -5216,7 +5376,7 @@ function swiftApiPlugin(): Plugin {
               ...(extraArgs ? { extraArgs } : {}),
               outputDir: join(swiftHome(), 'export', id, 'output'),
               status: 'running',
-              startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+              startedAt: localStamp(),
               log: [],
             };
             exportTasks.set(id, task);
@@ -5256,7 +5416,7 @@ function swiftApiPlugin(): Plugin {
             if (task.status === 'running') {
               task.status = 'stopped';
               task.proc?.kill('SIGTERM');
-              pushExportLog(task, '[TrainBench] 用户停止导出');
+              pushExportLog(task, errMsg('[TrainBench] 用户停止导出', '[TrainBench] Export stopped by user'));
             }
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ ok: true }));
@@ -5311,7 +5471,7 @@ function swiftApiPlugin(): Plugin {
             if (doc === null) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '没有这份技能文档（只放行技能目录内的 .md 文件）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvSkillDocMissing') }));
               return;
             }
             res.setHeader('Content-Type', 'application/json');
@@ -5410,7 +5570,7 @@ function swiftApiPlugin(): Plugin {
             if (launchMode() === 'expo') {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式不保存配置到运行机器' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveConfig') }));
               return;
             }
             const body = await readJsonBody(req);
@@ -5457,7 +5617,7 @@ function swiftApiPlugin(): Plugin {
           if (launchMode() === 'expo' && (req.method === 'POST' || req.method === 'DELETE')) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不保存配置到运行机器' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveConfig') }));
             return;
           }
           const url = new URL(req.url ?? '/', 'http://local');
@@ -5523,7 +5683,7 @@ function swiftApiPlugin(): Plugin {
         for (const s of workflowSessions.values()) {
           if (!isIdlePrewarm(s)) continue;
           if (now - s.createdAtMs < WORKFLOW_PREWARM_IDLE_MS) continue;
-          releasePrewarm(s, `空闲超过 ${Math.round(WORKFLOW_PREWARM_IDLE_MS / 60000)} 分钟未运行`);
+          releasePrewarm(s, errMsg(`空闲超过 ${Math.round(WORKFLOW_PREWARM_IDLE_MS / 60000)} 分钟未运行`, `idle for over ${Math.round(WORKFLOW_PREWARM_IDLE_MS / 60000)} minutes without a run`));
         }
       }, WORKFLOW_REAP_INTERVAL_MS);
       server.httpServer?.on('close', () => clearInterval(workflowReapTimer));
@@ -5545,7 +5705,7 @@ function swiftApiPlugin(): Plugin {
         writeFileSync(join(dir, 'graph.json'), JSON.stringify(graph, null, 2), 'utf-8');
         const session: WorkflowSession = {
           id, key, dir, state: 'idle',
-          startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+          startedAt: localStamp(),
           createdAtMs: Date.now(),
           log: [], events: [], nodesDone: [], nodesRunning: [], nodesFailed: [],
           activeNodes: [], activeEdges: [], usedEdges: [], seq: 0,
@@ -5583,11 +5743,11 @@ function swiftApiPlugin(): Plugin {
         }
         proc.stdin?.on('error', (error) => {
           session.state = 'lost';
-          handleSessionLine(session, `[TrainBench] 会话命令管道异常：${error.message}`);
+          handleSessionLine(session, errMsg(`[TrainBench] 会话命令管道异常：${error.message}`, `[TrainBench] Session command pipe error: ${error.message}`));
         });
         proc.on('error', (error) => {
           session.state = 'lost';
-          handleSessionLine(session, `[TrainBench] 会话进程异常：${error.message}`);
+          handleSessionLine(session, errMsg(`[TrainBench] 会话进程异常：${error.message}`, `[TrainBench] Session process error: ${error.message}`));
         });
         // close fires after stdout/stderr drain, so a trailing run_end is not overwritten by the exit event.
         proc.on('close', (code) => {
@@ -5855,7 +6015,7 @@ function swiftApiPlugin(): Plugin {
           if (launchMode() === 'expo' && (req.method === 'POST' || req.method === 'DELETE')) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不保存配置到运行机器' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveConfig') }));
             return;
           }
           const url = new URL(req.url ?? '/', 'http://local');
@@ -5887,7 +6047,7 @@ function swiftApiPlugin(): Plugin {
             if (!graph || !Array.isArray(graph.nodes)) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '创建编排需要画布声明（nodes 数组，可为空=空白画布）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvCanvasDeclarationRequired') }));
               return;
             }
             const now = new Date().toISOString();
@@ -6017,7 +6177,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               res.statusCode = 500;
               res.setHeader('Content-Type', 'application/json');
               res.end(JSON.stringify({
-                error: `升级服务失败（exit=${exitCode ?? 'spawn-error'}）`,
+                error: tStatic('api.srvUpgradeFailed', { code: exitCode ?? 'spawn-error' }),
                 detail: (stderrTail.join('') || raw || '').slice(-2000),
               }));
               return;
@@ -6068,20 +6228,20 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             if (!graph.nodes.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '画布声明不完整：需要至少一个节点' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvCanvasEmpty') }));
               return;
             }
             if (launchMode() === 'expo' && expoWorkflowBlocked(graph)) {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式仅支持 ray 集群或 remote 的编排' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoOrchestrationRemoteOnly') }));
               return;
             }
             const warmFull = remoteFullParamNodes(graph);
             if (warmFull.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `remote 资源仅支持 LoRA：模型节点 ${warmFull.join('、')} 的 train_type=full 请改为 lora` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvRemoteLoraOnlyNodes', { nodes: warmFull.join('、') }) }));
               return;
             }
             const session = ensureSession(key, graph);
@@ -6099,21 +6259,21 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             if (!graph.nodes.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '画布声明不完整：需要至少一个节点' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvCanvasEmpty') }));
               return;
             }
             /* Tier guard runs before ensureSession: a rejected tier must never spawn a session process */
             if (launchMode() === 'expo' && expoWorkflowBlocked(graph)) {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '展览模式仅支持 ray 集群或 remote 的编排' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoOrchestrationRemoteOnly') }));
               return;
             }
             const fullNodes = remoteFullParamNodes(graph);
             if (fullNodes.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `remote 资源仅支持 LoRA：模型节点 ${fullNodes.join('、')} 的 train_type=full 请改为 lora` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvRemoteLoraOnlyNodes', { nodes: fullNodes.join('、') }) }));
               return;
             }
             const target = String(body?.target ?? '').trim() || undefined;
@@ -6126,7 +6286,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             if (['queued', 'running', 'stopping', 'releasing'].includes(session.state)) {
               res.statusCode = 409;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'busy: 会话正在处理一次图调用', id: session.id }));
+              res.end(JSON.stringify({ error: tStatic('api.srvSessionBusy'), id: session.id }));
               return;
             }
             // Claim the submit window before the first await; if update fails, the previous graph must never run.
@@ -6170,7 +6330,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               const requestId = sendSessionCommand(s, { op: 'run', target, mode, steps });
               if (!requestId) {
                 s.state = 'lost';
-                return { status: 500, body: { error: '会话进程不可写（已退出）', id: s.id } };
+                return { status: 500, body: { error: tStatic('api.srvSessionNotWritable'), id: s.id } };
               }
               return {
                 status: 200,
@@ -6216,12 +6376,12 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             const requestId = sendSessionCommand(session, { op: segs[1] });
             if (!requestId) {
               res.statusCode = 500;
-              res.end(JSON.stringify({ error: '会话进程不可写（已退出）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvSessionNotWritable') }));
               return;
             }
             const reply = await waitForReply(session, requestId, 10_000);
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify(reply ?? { ok: false, error: `${segs[1]} 超时` }));
+            res.end(JSON.stringify(reply ?? { ok: false, error: tStatic('api.srvStepTimeout', { step: segs[1] }) }));
             return;
           }
           /* Stop this graph invocation: session and resident resources are kept (bounded prefetch may continue in the background) */
@@ -6267,12 +6427,12 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             });
             if (!requestId) {
               res.statusCode = 500;
-              res.end(JSON.stringify({ error: '会话进程不可写（已退出）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvSessionNotWritable') }));
               return;
             }
             const reply = await waitForReply(session, requestId, 30_000);
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify(reply ?? { ok: false, error: 'preview 超时' }));
+            res.end(JSON.stringify(reply ?? { ok: false, error: tStatic('api.srvPreviewTimeout') }));
             return;
           }
           res.statusCode = 405;
@@ -6321,7 +6481,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               if (!endpoint) {
                 res.statusCode = 409;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: 'remote 训练未配置 server 端点（任务级参数或全局偏好）' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvRemoteEndpointMissing') }));
                 return;
               }
               if (!task.remoteRunId) {
@@ -6352,7 +6512,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
                 /* Server unreachable/404: pass the error body straight to the caller (visible in UI state); never silently degrade to an empty list */
                 res.statusCode = 502;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: `server 侧 checkpoint 枚举失败: ${String(e)}` }));
+                res.end(JSON.stringify({ error: tStatic('api.srvServerCheckpointListFailed', { reason: String(e) }) }));
               }
               return;
             }
@@ -6430,7 +6590,10 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
                 invalidateRemoteLoras();
                 pushTrainLog(
                   task,
-                  `[TrainBench] 远端清理旧 checkpoint：保留最新 ${keep} 个，删除 ${victims.map((v) => v.name).join('、') || '（无）'}`,
+                  errMsg(
+                    `[TrainBench] 远端清理旧 checkpoint：保留最新 ${keep} 个，删除 ${victims.map((v) => v.name).join('、') || '（无）'}`,
+                    `[TrainBench] Remote pruned old checkpoints: kept the latest ${keep}, deleted ${victims.map((v) => v.name).join(', ') || '(none)'}`,
+                  ),
                 );
                 res.setHeader('Content-Type', 'application/json');
                 res.end(
@@ -6439,7 +6602,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               } catch (e) {
                 res.statusCode = 502;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: `server 侧 checkpoint 清理失败: ${String(e)}` }));
+                res.end(JSON.stringify({ error: tStatic('api.srvServerCheckpointCleanFailed', { reason: String(e) }) }));
               }
               return;
             }
@@ -6454,11 +6617,11 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               for (const v of victims) rmSync(join(task.outputDir, v.name), { recursive: true, force: true });
             } catch (e) {
               res.statusCode = 500;
-              res.end(JSON.stringify({ error: `清理失败: ${String(e)}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvCleanFailed', { reason: String(e) }) }));
               return;
             }
             writeTrainLineage(task);
-            pushTrainLog(task, `[TrainBench] 清理旧 checkpoint：保留最新 ${keep} 个，删除 ${victims.map((v) => v.name).join('、')}`);
+            pushTrainLog(task, errMsg(`[TrainBench] 清理旧 checkpoint：保留最新 ${keep} 个，删除 ${victims.map((v) => v.name).join('、')}`, `[TrainBench] Pruned old checkpoints: kept the latest ${keep}, deleted ${victims.map((v) => v.name).join(', ')}`));
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ pruned: victims.map((v) => v.name), kept: ckpts.slice(0, keep).map((c) => c.name) }));
             return;
@@ -6504,7 +6667,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             /* If the local absolute path does not exist, the loader treats it as a hub id, probes the network and runs the full timeout; fail fast first */
             if (dataset.startsWith('/') && !existsSync(dataset)) {
               res.statusCode = 400;
-              res.end(JSON.stringify({ error: `路径不存在: ${dataset}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPathNotFound', { path: dataset }) }));
               return;
             }
             let stdout = '';
@@ -6593,7 +6756,7 @@ if (req.method === 'POST' && !seg0) {
               if (body.mode === 'code' || pmode !== 'remote') {
                 res.statusCode = 403;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: '展览模式仅支持 mode=remote 的训练' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvExpoRemoteTrainOnly') }));
                 return;
               }
             }
@@ -6603,7 +6766,7 @@ if (req.method === 'POST' && !seg0) {
               if (!code.trim()) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: '代码不能为空' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvCodeEmpty') }));
                 return;
               }
               const gpus = (Array.isArray(body.gpus) ? body.gpus : [])
@@ -6637,7 +6800,7 @@ if (req.method === 'POST' && !seg0) {
                 /* args is the on-disk file itself — the first log line echoes python <file>, same source as the display */
                 args: [codeFile],
                 status: 'running',
-                startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+                startedAt: localStamp(),
                 log: [],
                 metrics: [],
               };
@@ -6688,7 +6851,7 @@ if (req.method === 'POST' && !seg0) {
               if (!key) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: '展览模式需要访客令牌（x-swift-api-key）作为远端训练凭据' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvExpoTrainTokenRequired') }));
                 return;
               }
               /* The visitor's token is the only remote-training credential here: a value coming from a stale snapshot or from a machine-side form must not outrank it */
@@ -6697,7 +6860,7 @@ if (req.method === 'POST' && !seg0) {
               if (localRefs.length) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: `展览模式仅支持 hub 数据集 id，本机路径不可用：${localRefs.join(', ')}` }));
+                res.end(JSON.stringify({ error: tStatic('api.srvExpoHubDatasetOnly', { refs: localRefs.join(', ') }) }));
                 return;
               }
             }
@@ -6710,7 +6873,7 @@ if (req.method === 'POST' && !seg0) {
               if (!RL_TYPES.has(rlType)) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: `不支持的 rl_type: ${rlType}（dpo/kto/orpo/cpo/simpo/rm/grpo/ppo/rft/gkd/opsd/mopd）` }));
+                res.end(JSON.stringify({ error: tStatic('api.srvUnsupportedRlType', { type: rlType }) }));
                 return;
               }
               params.rl_type = rlType;
@@ -6725,13 +6888,13 @@ if (req.method === 'POST' && !seg0) {
             if (!model) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '模型必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvModelRequired') }));
               return;
             }
             if (!datasets.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '至少选择一个训练数据集' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNoTrainDatasetSelected') }));
               return;
             }
             const id = `train-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -6741,7 +6904,7 @@ if (req.method === 'POST' && !seg0) {
               && (tuner !== 'lora' || splitExtraArgs(extraArgs ?? '').some((a) => a === '--tuner' || a.startsWith('--tuner=')))) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'remote 训练仅支持 LoRA：远端服务只在常驻基座上挂 adapter，不支持全参或 trainable_tokens。请将 tuner 设为 lora，并去掉额外参数中的 --tuner' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvRemoteTrainLoraOnly') }));
               return;
             }
             /* Remote endpoint snapshot is pinned per task: task params > global preferences > hub defaults (ms→modelscope.cn/twinkle, hf→modelscope.ai/twinkle, read live per hubMode). The resolved result is written back to params.server_base_url — list/detail show where this training run actually runs, with the same field semantics as resume restoration (argv→params); credentials are not pinned (server_api_key keeps its injection chain via task params or global preferences). Reachability is probed before pinning: the CLI retries forever on an unreachable endpoint, so failing to connect within 3s rejects creation with 400 and the error is shown on the creation form. */
@@ -6754,7 +6917,7 @@ if (req.method === 'POST' && !seg0) {
                   res.statusCode = 400;
                   res.setHeader('Content-Type', 'application/json');
                   res.end(JSON.stringify({
-                    error: `remote 端点不可达：${err instanceof Error ? err.message : String(err)}——请确认 twinkle-server 已启动，或地址/端口填写正确`,
+                    error: tStatic('api.srvRemoteUnreachable', { reason: err instanceof Error ? err.message : String(err) }),
                   }));
                   return;
                 }
@@ -6786,7 +6949,7 @@ if (req.method === 'POST' && !seg0) {
               ...base,
               args: buildTrainArgs(base),
               status: 'running',
-              startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+              startedAt: localStamp(),
               log: [],
               metrics: [],
             };
@@ -6825,6 +6988,25 @@ if (req.method === 'POST' && !seg0) {
             return;
           }
           if (req.method === 'DELETE' && seg0) {
+            /* purge=1: really remove the record — task table entry + history index entry (the list page delete button; plain DELETE stays the stop operation, and the AI delete_task tool keeps its stop synonym semantics on purpose). Idempotent on unknown ids; refused while running/starting (a live process must be stopped first, otherwise the record would outlive its supervision). The run directory (output.log, metrics.jsonl and the checkpoints under it) is deliberately kept: deleting the record is not deleting the artifacts — checkpoints are training products worth gigabytes; disk cleanup goes through prune_checkpoints. */
+            if (new URL(req.url, 'http://local').searchParams.get('purge') === '1') {
+              const task = trainTasks.get(seg0);
+              if (task && !taskOwnedBy(req, task.owner)) {
+                res.statusCode = 404;
+                res.end(JSON.stringify({ error: 'unknown train task' }));
+                return;
+              }
+              if (task && (task.status === 'running' || task.status === 'starting')) {
+                res.statusCode = 409;
+                res.end(JSON.stringify({ error: errMsg('任务仍在运行，请先停止再删除记录', 'Task is still running - stop it before deleting the record') }));
+                return;
+              }
+              if (task) trainTasks.delete(seg0);
+              removeHistory('train', seg0);
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ ok: true }));
+              return;
+            }
             const task = trainTasks.get(seg0);
             /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
             if (task && !taskOwnedBy(req, task.owner)) {
@@ -6849,23 +7031,29 @@ if (req.method === 'POST' && !seg0) {
                   /* Process already gone: finalize directly */
                 }
               }
-              pushTrainLog(task, '[TrainBench] 用户停止训练');
+              pushTrainLog(task, errMsg('[TrainBench] 用户停止训练', '[TrainBench] Training stopped by user'));
               /* Remote form: killing the local driver only stops the request source — the server-side training (adapter slot / queued task) is still alive and must be released explicitly. Forward stop_training (token auth + run id; no driver session needed); failures are logged loudly (invariant: stop must not pretend completion — when the server is unreachable it must be visible in the log). Once the driver is killed the session heartbeat stops; the server's expiry reclamation is the fallback when this channel is unavailable. */
               if (task.params.mode === 'remote') {
                 const endpoint = effectiveRemoteEndpoint(task);
                 if (endpoint && task.remoteRunId) {
                   try {
                     await serverStopTraining(endpoint, task.model, task.remoteRunId);
-                    pushTrainLog(task, `[TrainBench] server 侧训练已释放：run=${task.remoteRunId}`);
+                    pushTrainLog(task, errMsg(`[TrainBench] server 侧训练已释放：run=${task.remoteRunId}`, `[TrainBench] server-side run released: run=${task.remoteRunId}`));
                   } catch (e) {
-                    pushTrainLog(task, `[TrainBench] server 侧训练释放失败（将依赖会话过期回收）: ${String(e)}`);
+                    pushTrainLog(task, errMsg(`[TrainBench] server 侧训练释放失败 （将依赖会话过期回收）: ${String(e)}`, `[TrainBench] server-side release failed (the session expiry will reclaim it): ${String(e)}`));
                   }
                 } else {
                   pushTrainLog(
                     task,
                     endpoint
-                      ? '[TrainBench] server 侧训练未释放：run id 尚未回显（训练还在启动期），将依赖会话过期回收'
-                      : '[TrainBench] server 侧训练未释放：未配置 server 端点，将依赖会话过期回收',
+                      ? errMsg(
+                          '[TrainBench] server 侧训练未释放：run id 尚未回显（训练还在启动期），将依赖会话过期回收',
+                          '[TrainBench] server-side run not released: run id not echoed back yet (still starting); the session expiry will reclaim it',
+                        )
+                      : errMsg(
+                          '[TrainBench] server 侧训练未释放：未配置 server 端点，将依赖会话过期回收',
+                          '[TrainBench] server-side run not released: no server endpoint configured; the session expiry will reclaim it',
+                        ),
                   );
                 }
               }
@@ -6892,7 +7080,7 @@ if (req.method === 'POST' && !seg0) {
           if (launchMode() === 'expo' && (req.method === 'POST' || req.method === 'DELETE')) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不允许在运行机器上执行任务' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoLocalTask') }));
             return;
           }
           const url = new URL(req.url ?? '/', 'http://local');
@@ -6968,7 +7156,7 @@ if (req.method === 'POST' && !seg0) {
             if (!script) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'script 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvScriptRequired') }));
               return;
             }
             /* args is passed to spawn element by element with no shell concatenation — no injection surface */
@@ -6979,13 +7167,13 @@ if (req.method === 'POST' && !seg0) {
             if (!abs || !withinRealRoots(abs, [workspaceRoot()])) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '脚本路径超出工作空间（只能在 ~/.trainbench/workspace 内执行）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvScriptOutsideWorkspace') }));
               return;
             }
             if (!existsSync(abs)) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `工作空间里没有这个文件: ${script}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvScriptMissing', { script }) }));
               return;
             }
             /* A script may be a multi-file directory: the entry file is found by conventional names (python-style main.py / run.py / __main__.py first, then shell/node-style main.sh / run.sh / main.bash / main.js / index.js / main.mjs / index.mjs); if none is found, the error suggests filling in the full file path. script is rewritten to the 'directory/entry' form — the list, log command line and detail createCommand then show the file that actually runs, no longer misleading. */
@@ -7001,7 +7189,7 @@ if (req.method === 'POST' && !seg0) {
                 res.setHeader('Content-Type', 'application/json');
                 res.end(
                   JSON.stringify({
-                    error: `目录 ${script} 里没有约定入口文件（main.py / run.py / main.sh / main.js / index.js 等）；或改填脚本文件的完整路径`,
+                    error: tStatic('api.srvScriptEntryMissing', { script }),
                   }),
                 );
                 return;
@@ -7024,7 +7212,7 @@ if (req.method === 'POST' && !seg0) {
               script: displayScript,
               args,
               status: 'running',
-              startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+              startedAt: localStamp(),
               log: [],
               ...(name ? { name } : {}),
               ...(conv ? { conv } : {}),
@@ -7058,7 +7246,7 @@ if (req.method === 'POST' && !seg0) {
             /* Shell command scripts are excluded from the save system: one-off glue is not worth saving and should not appear in the selection surface */
             if (hasSaved && ['.sh', '.bash'].includes(extname(task.script).toLowerCase())) {
               res.statusCode = 400;
-              res.end(JSON.stringify({ error: 'shell 脚本不参与保存' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvShellScriptNotSaved') }));
               return;
             }
             if (hasName) {
@@ -7084,7 +7272,7 @@ if (req.method === 'POST' && !seg0) {
             if (task.status === 'running') {
               task.status = 'stopped';
               task.proc?.kill('SIGTERM');
-              pushScriptLog(task, '[TrainBench] 用户停止脚本');
+              pushScriptLog(task, errMsg('[TrainBench] 用户停止脚本', '[TrainBench] Script stopped by user'));
               writeScriptMeta(task);
             }
             res.setHeader('Content-Type', 'application/json');
@@ -7161,13 +7349,13 @@ if (req.method === 'POST' && !seg0) {
               if (!visitorKey(req)) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: '展览模式需要访客令牌（x-swift-api-key）' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvExpoTokenRequired') }));
                 return;
               }
               if (metric.kind === 'custom' || mode !== 'checkpoint') {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: '展览模式仅支持 evalscope 基准 + checkpoint 时机：自定义判分需要脚本，训练中/并行评测需要本机显卡' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvExpoChallengerLimited') }));
                 return;
               }
             }
@@ -7216,7 +7404,7 @@ if (req.method === 'POST' && !seg0) {
             if (missing.length) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `缺少必填字段: ${missing.join(', ')}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvMissingFields', { fields: missing.join(', ') }) }));
               return;
             }
             /* Only the owner's ledger file is written, and the owner's earlier sessions are kept: another visitor's sessions are never rewritten, and creating a session must not drop the ones already there */
@@ -7452,7 +7640,7 @@ if (req.method === 'POST' && !seg0) {
             if (!valid) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `没有这个组件模板: ${name || '(空)'}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvChallengerTemplateMissing', { name: name || '(空)' }) }));
               return;
             }
             const dest = join(workspaceRoot(), 'challenger', `${name}.py`);
@@ -7461,7 +7649,7 @@ if (req.method === 'POST' && !seg0) {
               res.setHeader('Content-Type', 'application/json');
               res.end(
                 JSON.stringify({
-                  error: `workspace/challenger/${name}.py 已存在（可能是改过的继承版）；要重装先删掉它`,
+                  error: tStatic('api.srvChallengerExists', { name }),
                 }),
               );
               return;
@@ -7488,7 +7676,7 @@ if (req.method === 'POST' && !seg0) {
           if (launchMode() === 'expo') {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不保存对话到运行机器' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveChat') }));
             return;
           }
           if (req.method === 'GET') {
@@ -7561,13 +7749,13 @@ if (req.method === 'POST' && !seg0) {
               if (pageTools.some((p) => tools.includes(p.name) || p.name === 'create_link')) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: 'page tool 名与注册表工具名冲突' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvPageToolNameClash') }));
                 return;
               }
               if (JSON.stringify(pageTools).length > 100_000) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: 'pageTools 体积超限' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvPageToolsTooLarge') }));
                 return;
               }
             }
@@ -7578,7 +7766,7 @@ if (req.method === 'POST' && !seg0) {
             if (!text || !models.length || !engine) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'text 与 models 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvTextModelsRequired') }));
               return;
             }
             /* Page-level approval bypass master switch: on the engine side it approves every approval of that turn with the same semantics */
@@ -7684,7 +7872,7 @@ if (req.method === 'POST' && !seg0) {
             if (!model) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'model 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvModelRequired') }));
               return;
             }
             engine?.abortTurn(conv, model);
@@ -7700,7 +7888,7 @@ if (req.method === 'POST' && !seg0) {
             if (!from || !to) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'from/to 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvFromToRequired') }));
               return;
             }
             const current = readConvs();
@@ -7728,7 +7916,7 @@ if (req.method === 'POST' && !seg0) {
             if (!model || !callId) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'model 与 callId 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvModelCallIdRequired') }));
               return;
             }
             const raw = typeof body.result === 'string' ? body.result : '';
@@ -7805,7 +7993,7 @@ if (req.method === 'POST' && !seg0) {
             if (!command) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'command 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvCommandRequired') }));
               return;
             }
             engine?.addAllowedCommand(command);
@@ -7819,7 +8007,7 @@ if (req.method === 'POST' && !seg0) {
             if (!conv) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'conv 必填' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvConvRequired') }));
               return;
             }
             engine?.setBypass(conv, body.on === true);
@@ -7874,7 +8062,7 @@ if (req.method === 'POST' && !seg0) {
           if (!config) {
             res.statusCode = 404;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: `未配置的模型: ${body.model}` }));
+            res.end(JSON.stringify({ error: tStatic('api.srvModelNotRegistered', { id: body.model }) }));
             return;
           }
           /* MS inference endpoints authenticate with the server-resolved MS PAT (settings
@@ -7913,8 +8101,9 @@ if (req.method === 'POST' && !seg0) {
           if (!upstream.ok) {
             try {
               const upstreamText = await upstream.clone().text().catch(() => '');
+              /* Under TRAINBENCH_HOME (0600), not /tmp: the record holds the whole conversation */
               appendFileSync(
-                '/tmp/chat-reject.jsonl',
+                join(swiftHome(), 'chat-reject.jsonl'),
                 JSON.stringify({
                   ts: new Date().toISOString(),
                   model: String(body.model),
@@ -7923,7 +8112,7 @@ if (req.method === 'POST' && !seg0) {
                   sanitized,
                   requestBody: body,
                 }) + '\n',
-                'utf-8',
+                { encoding: 'utf-8', mode: 0o600 },
               );
             } catch {
               /* Persist failure does not affect forwarding */
@@ -7974,7 +8163,7 @@ if (req.method === 'POST' && !seg0) {
           if (launchMode() === 'expo') {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不保存配置到运行机器' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveConfig') }));
             return;
           }
           if (req.method === 'POST') {
@@ -8014,7 +8203,7 @@ if (req.method === 'POST' && !seg0) {
           if (!body.query) {
             res.statusCode = 400;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: 'query 必填' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvQueryRequired') }));
             return;
           }
           const { tavilyKey } = loadSearch();
@@ -8039,7 +8228,7 @@ if (req.method === 'POST' && !seg0) {
             }
             res.statusCode = 502;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: `Tavily 搜索失败: ${detail || upstream.status}` }));
+            res.end(JSON.stringify({ error: tStatic('api.srvTavilyFailed', { reason: detail || upstream.status }) }));
             return;
           }
           const data = (await upstream.json()) as {
@@ -8087,11 +8276,18 @@ if (req.method === 'POST' && !seg0) {
           let abs: string | null;
           let baseRoot: string;
           if (body.root === 'external') {
+            /* Exhibition mode: the registered roots belong to the host machine, not to the visitors */
+            if (launchMode() === 'expo') {
+              res.statusCode = 403;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: tStatic('api.srvExpoNoExternalRoots') }));
+              return;
+            }
             abs = confineExternal(body.path ?? '');
             if (!abs) {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '路径不在任何已登记的外部数据目录 内（偏好设置 → 外部数据目录）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPathOutsideExternalRoots') }));
               return;
             }
             baseRoot = externalRootOf(abs) ?? abs;
@@ -8101,7 +8297,7 @@ if (req.method === 'POST' && !seg0) {
               if (!swiftEnv) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: '当前 python 环境未装 swift，无源码可读' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvSwiftSourceUnavailable') }));
                 return;
               }
               /* swift.__file__ is the package's __init__.py; the package root is its parent directory */
@@ -8114,7 +8310,7 @@ if (req.method === 'POST' && !seg0) {
             if (!abs || !withinRealRoots(abs, [baseRoot])) {
               res.statusCode = 403;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '路径超出允许的根目录' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPathOutsideAllowedRoots') }));
               return;
             }
           }
@@ -8122,7 +8318,7 @@ if (req.method === 'POST' && !seg0) {
           if (launchMode() === 'expo' && (body.op === 'write' || body.op === 'edit')) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不保存文件到运行机器' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoSaveFile') }));
             return;
           }
           /* Exhibition mode: the session directories hold every visitor's orchestration declaration and run log, so they are not readable through the shared workspace (grep skips the directory below) */
@@ -8133,7 +8329,7 @@ if (req.method === 'POST' && !seg0) {
           ) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式下会话目录不对访客开放' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoSessionDirClosed') }));
             return;
           }
           /* The swift source root and external data roots are read-only: only list / read allowed */
@@ -8154,7 +8350,7 @@ if (req.method === 'POST' && !seg0) {
             if (!existsSync(abs) || !statSync(abs).isDirectory()) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `不是目录: ${body.path}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNotDir', { path: body.path }) }));
               return;
             }
             const entries = readdirSync(abs).map((name) => ({
@@ -8169,7 +8365,7 @@ if (req.method === 'POST' && !seg0) {
             if (!existsSync(abs) || statSync(abs).isDirectory()) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `不是文件: ${body.path}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNotFile', { path: body.path }) }));
               return;
             }
             /* Line-range read: streams a slice of large files (GB-scale data), not bound by the 512KB whole-read limit */
@@ -8193,7 +8389,7 @@ if (req.method === 'POST' && !seg0) {
             if (statSync(abs).size > 512 * 1024) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: '文件超过 512KB，超出工具单次读取上限' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvFileTooLarge') }));
               return;
             }
             res.setHeader('Content-Type', 'application/json');
@@ -8205,7 +8401,7 @@ if (req.method === 'POST' && !seg0) {
             if (!pattern) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'grep 需要 pattern（正则）' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvGrepNeedsPattern') }));
               return;
             }
             let re: RegExp;
@@ -8214,13 +8410,13 @@ if (req.method === 'POST' && !seg0) {
             } catch (e) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `正则无效: ${e}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvInvalidRegex', { reason: String(e) }) }));
               return;
             }
             if (!existsSync(abs)) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `路径不存在: ${body.path}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvPathNotFound', { path: body.path }) }));
               return;
             }
             const maxResults =
@@ -8254,7 +8450,7 @@ if (req.method === 'POST' && !seg0) {
             if (!existsSync(abs) || statSync(abs).isDirectory()) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `不是文件: ${body.path}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNotFile', { path: body.path }) }));
               return;
             }
             const ext = extname(abs).toLowerCase();
@@ -8270,7 +8466,7 @@ if (req.method === 'POST' && !seg0) {
               if (statSync(abs).size > 512 * 1024) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: 'JSON 超过 512KB，结构不定型无法画像——用 read_file 的行范围读片段' }));
+                res.end(JSON.stringify({ error: tStatic('api.srvJsonTooLarge') }));
                 return;
               }
               let data: unknown;
@@ -8279,7 +8475,7 @@ if (req.method === 'POST' && !seg0) {
               } catch (e) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: `JSON 解析失败: ${e}` }));
+                res.end(JSON.stringify({ error: tStatic('api.srvJsonParseFailed', { reason: String(e) }) }));
                 return;
               }
               const records = Array.isArray(data) ? data.filter((x) => x && typeof x === 'object') : [data];
@@ -8315,7 +8511,7 @@ if (req.method === 'POST' && !seg0) {
             }
             res.statusCode = 400;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '只支持 .csv / .tsv / .jsonl / .json 文件的画像' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvProfileUnsupportedFile') }));
             return;
           }
           if (body.op === 'edit') {
@@ -8324,19 +8520,19 @@ if (req.method === 'POST' && !seg0) {
             if (!oldString) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'oldString 不能为空' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvOldStringEmpty') }));
               return;
             }
             if (oldString === newString) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'oldString 与 newString 相同，没有可执行的替换' }));
+              res.end(JSON.stringify({ error: tStatic('api.srvEditNoop') }));
               return;
             }
             if (!existsSync(abs) || statSync(abs).isDirectory()) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: `不是文件: ${body.path}` }));
+              res.end(JSON.stringify({ error: tStatic('api.srvNotFile', { path: body.path }) }));
               return;
             }
             const content = readFileSync(abs, 'utf-8');
@@ -8345,7 +8541,7 @@ if (req.method === 'POST' && !seg0) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
               res.end(
-                JSON.stringify({ error: 'oldString 在文件里找不到；内容可能已被改过，先 read_file 看当前内容再定锚点' }),
+                JSON.stringify({ error: tStatic('api.srvEditAnchorMissing') }),
               );
               return;
             }
@@ -8354,7 +8550,7 @@ if (req.method === 'POST' && !seg0) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
               res.end(
-                JSON.stringify({ error: `oldString 出现了 ${count} 次，不唯一；扩大锚点上下文使它唯一，或显式 replace_all` }),
+                JSON.stringify({ error: tStatic('api.srvEditAnchorAmbiguous', { count }) }),
               );
               return;
             }
@@ -8378,7 +8574,7 @@ if (req.method === 'POST' && !seg0) {
           }
           res.statusCode = 400;
           res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ error: 'op 必须是 list / read / grep / profile / write / edit' }));
+          res.end(JSON.stringify({ error: tStatic('api.srvInvalidOp') }));
         } catch (e) {
           res.statusCode = 500;
           res.setHeader('Content-Type', 'application/json');
@@ -8399,13 +8595,13 @@ if (req.method === 'POST' && !seg0) {
           if (launchMode() === 'expo') {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: '展览模式不在运行机器上执行命令' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvExpoNoShell') }));
             return;
           }
           if (!body.cmd || typeof body.cmd !== 'string') {
             res.statusCode = 400;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: 'cmd 必填' }));
+            res.end(JSON.stringify({ error: tStatic('api.srvCmdRequired') }));
             return;
           }
           const verdict = classifyShell(body.cmd);
@@ -8428,11 +8624,29 @@ if (req.method === 'POST' && !seg0) {
   };
 }
 
-/* Vite 403s requests whose Host is neither localhost nor an IP address. Behind a reverse proxy (container platforms, hosted notebooks) the Host is the proxy's public domain, so set TRAINBENCH_ALLOWED_HOSTS to the domains in front of this server: comma-separated host names or .suffixes; 'true' disables the check. */
-const extraAllowedHosts = String(process.env.TRAINBENCH_ALLOWED_HOSTS ?? '')
+/* Who may reach TrainBench (no login). By default only this machine. TRAINBENCH_ALLOWED_HOSTS lists the
+ * clients that may connect, comma-separated: an IP matches the address the request comes from (a request
+ * through a reverse proxy carries the proxy's address), a host name matches the request's Host header
+ * (vite refuses other host names). A list opens the listen address; TRAINBENCH_HOST pins it instead.
+ * 'true', TRAINBENCH_HOST=0.0.0.0 or `--host 0.0.0.0` listens for everyone and logs a warning. */
+const allowedClients = String(process.env.TRAINBENCH_ALLOWED_HOSTS ?? '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
+const anyoneMayConnect = process.env.TRAINBENCH_ALLOWED_HOSTS?.trim() === 'true';
+const allowedClientIps = new Set(allowedClients.filter((entry) => isIP(entry) !== 0));
+const extraAllowedHosts = allowedClients.filter((entry) => isIP(entry) === 0);
+
+const isLoopbackListen = (host: boolean | string | undefined): boolean =>
+  !host || host === 'localhost' || host === '127.0.0.1' || host === '::1';
+
+function clientMayConnect(req: IncomingMessage): boolean {
+  /* Only a list that names client IPs filters by address: a host-name list is already enforced by vite */
+  if (allowedClientIps.size === 0) return true;
+  if (extraAllowedHosts.includes((req.headers.host ?? '').split(':')[0])) return true;
+  const address = (req.socket.remoteAddress ?? '').replace(/^::ffff:/i, '');
+  return address === '::1' || address.startsWith('127.') || allowedClientIps.has(address);
+}
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), swiftApiPlugin()],
@@ -8442,10 +8656,10 @@ export default defineConfig({
     },
   },
   server: {
-    host: true,
+    host: process.env.TRAINBENCH_HOST || (allowedClients.length > 0 && !anyoneMayConnect ? true : '127.0.0.1'),
     port: 5180,
     strictPort: false,
-    allowedHosts: process.env.TRAINBENCH_ALLOWED_HOSTS?.trim() === 'true' ? true : extraAllowedHosts,
+    allowedHosts: anyoneMayConnect ? true : extraAllowedHosts,
     // fs.inotify.max_user_watches is only 8192 on this machine and already used up by large-repo indexers,
     // so inotify would crash with ENOSPC. TrainBench has few files of its own; polling is more robust.
     watch: {

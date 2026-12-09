@@ -17,7 +17,7 @@ import type { TFn } from './nodeTypes';
 import type { GraphEdge, GraphFrame, GraphNode } from './nodeTypes';
 import { useT } from '@/i18n';
 import { DEFAULT_PRESET, PRESETS, buildPreset, clonePreset, type TrainType } from './presets';
-import { getWorkflowLog, getWorkflowSession, getWorkflowSessionByKey, pauseWorkflowRun, prewarmWorkflowSession, releaseWorkflowSession, resumeWorkflowRun, startWorkflowRun, stopWorkflowRun } from '../../api/workflow';
+import { getWorkflowLog, getWorkflowSession, getWorkflowSessionByKey, pauseWorkflowRun, releaseWorkflowSession, resumeWorkflowRun, startWorkflowRun, stopWorkflowRun } from '../../api/workflow';
 import type { WorkflowEvent, WorkflowResourceDecl, WorkflowRunSubmission, WorkflowSessionSnapshot } from '../../api/workflow';
 import { createFlow, getFlow, saveFlow } from '../../api/flows';
 import type { FlowGraph } from '../../api/flows';
@@ -52,6 +52,7 @@ import {
 import { contentHeight } from '@/layout/metrics';
 import { useSettings } from '@/settings/SettingsContext';
 import { useRemoteModels } from '@/hooks/useRemoteListing';
+import { useChatModelGroups } from '@/hooks/useChatModelGroups';
 import { MODULES } from '@/theme/modules';
 
 /** Name each node so it can be referenced in YAML and code. A numeric suffix is added only when the type repeats — a single loss is named loss, not loss_1. */
@@ -253,10 +254,10 @@ export function WorkflowEditorPage() {
           msToken ? listMsModels({ apiKey: msToken }).catch(() => null) : Promise.resolve(null),
         ]);
         setMsModelIds(new Set((ms?.models ?? []).map((m) => m.model)));
-        /* Merge manually added MS inference entries with the popularity list, deduplicated */
+        /* Merge manually added MS inference entries with the popularity list (a same-name manual entry replaces the official one) */
         const merged = mergeMsModels(ms, configs);
-        setModelConfigs(merged);
-        setAiModel((prev) => prev || ms?.default || merged[0]?.id || '');
+        setModelConfigs(merged.models);
+        setAiModel((prev) => prev || merged.default || merged.models.find((c) => c.alive !== false)?.id || '');
       } catch {
         /* Model list unreachable: the AI panel shows no available model and send falls back to the offline script */
       }
@@ -264,12 +265,12 @@ export function WorkflowEditorPage() {
   }, [msToken]);
   /* Model selection is global memory: restore the last choice after settings load (only if still in the list); this page writes back via onModelChange so all assistants share it */
   useEffect(() => {
-    if (settings.aiModel && modelConfigs.some((c) => c.id === settings.aiModel)) {
+    if (settings.aiModel && modelConfigs.some((c) => c.id === settings.aiModel && c.alive !== false)) {
       setAiModel(settings.aiModel);
     }
   }, [settings.aiModel, modelConfigs]);
   const aiBaseConv = flowId ? `wf-${flowId}` : '';
-  const aiModelOptions = modelConfigs.map((m) => ({ value: m.id, label: m.id }));
+  const aiModelGroups = useChatModelGroups(modelConfigs);
   const aiApiKey = msModelIds.has(aiModel) ? msToken : undefined;
   const [runState, setRunState] = useState<RunState>('idle');
   /** Current resident session id (key of the vite session table). Kept after a run ends: the output page's preview targets this session (run_end carries no outputs); only discarded on example switch. */
@@ -893,7 +894,7 @@ export function WorkflowEditorPage() {
     })();
   };
 
-  const [panelOpen, setPanelOpen] = useState(true);
+  const [panelOpen, setPanelOpen] = useState(false);
 
   /** Submit and execution are separate: submission only locks the entry; a node spinner must wait for the real node.running. */
   const beginRun = (target?: string) => {
@@ -934,6 +935,9 @@ export function WorkflowEditorPage() {
       } catch (error) {
         if (pollGeneration.current !== generation) return;
         setRunState('idle');
+        /* A failed submit never enters polling and the log panel would freeze on the placeholder rows --
+         * write the error into the panel so it is directly visible on the run log, not just in a vanishing toast */
+        setLogLines((lines) => [...lines, `[TrainBench] Submit failed: ${String(error)}`]);
         toast.error(String(error));
       } finally {
         if (pollGeneration.current === generation) {
@@ -950,22 +954,7 @@ export function WorkflowEditorPage() {
     if (nodes.some((n) => n.id === id)) beginRun(id);
   };
 
-  /* Pre-warm the resident session: hide the cold start (python imports + ray + DeviceGroup declaration, ~10s measured) inside the time the user spends looking at the graph. Saved experiments wait for load (GPU backfill in place) — default picks would plan the wrong DeviceGroup; unsaved experiments wait for a GPU pick. Debounce merges rapid pick changes; an existing live session with the same key is reused, not restarted. rebuild_required after pre-warm is handled on the run-submit path by auto-releasing a never-run session. Failure is silent: pre-warm is an optimization, and run submit re-runs ensureSession and reports real errors. */
-  useEffect(() => {
-    if (submittingRef.current || activeRun.current) return;
-    if (flowId && !flowLoaded.current) return;
-    const res = resourceDecl();
-    /* remote only needs the endpoint ready (model is on the server, no GPU to probe); no pre-warm when url is empty */
-    const resourceReady = res.mode === 'local' ? !!res.cards?.length
-      : res.mode === 'remote' ? !!res.server_url : !!res.cluster_address;
-    if (!resourceReady) return;
-    const handle = window.setTimeout(() => {
-      if (submittingRef.current || activeRun.current) return;
-      prewarmWorkflowSession(serializeGraph(), flowId ?? preset.key).catch(() => {});
-    }, 800);
-    return () => window.clearTimeout(handle);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gpuSel, clusterAddress, flowId, preset.key]);
+  // 配置页只声明资源；常驻进程由用户启动时的 ensureSession 路径创建。
 
   /** Run controls. The AI control card and the toolbar buttons share this path. pause/resume/stop send session commands without releasing resident resources; pause takes effect at the next node boundary (the running node finishes), resume resumes scheduling immediately. */
   const control = (op: 'start' | 'pause' | 'resume' | 'stop') => {
@@ -997,7 +986,14 @@ export function WorkflowEditorPage() {
   const releaseSession = () => {
     /* The button outlives the run: a run's end clears activeRun (the poll stops) while runId is kept for the output preview, so the session id is read from whichever is live -- reading only activeRun made the click a silent no-op on every ended run, and a session that has run is never reaped otherwise. */
     const id = activeRun.current?.id ?? runId;
-    if (!id || runState === 'running') return;
+    if (!id) {
+      toast.warning(t('wf.noActiveRun'));
+      return;
+    }
+    if (runState === 'running') {
+      toast.warning(t('wf.flowReleaseBusy'));
+      return;
+    }
     stopPoll();
     releaseWorkflowSession(id)
       .then(() => {
@@ -1113,11 +1109,11 @@ export function WorkflowEditorPage() {
   };
 
   return (
-    <div className="flex flex-col" style={{ height: contentHeight() }}>
+    <div className="flex flex-col" style={{ height: `calc(${contentHeight()} - var(--module-nav-h, 0px))` }}>
       {/* Canvas apps use a slim toolbar, not the large page header */}
-      <div className="bg-background border-border/60 flex h-[46px] flex-none items-center gap-2.5 border-b px-3">
+      <div className="bg-card border-border/60 flex min-h-14 flex-none flex-wrap items-center gap-2 border-b px-4 py-2">
         <Link
-          to={mod.path}
+          to="/workflow/history"
           className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-xs transition-colors"
         >
           <ChevronLeft className="size-3" />
@@ -1191,7 +1187,11 @@ export function WorkflowEditorPage() {
           </Hint>
         )}
 
-        <div className="ms-auto flex items-center gap-2">
+        <div className="ms-auto flex max-w-full flex-wrap items-center justify-end gap-2">
+          <Button variant={panelOpen ? 'secondary' : 'outline'} size="sm" className="h-9 rounded-lg" aria-expanded={panelOpen}
+            onClick={() => { setView('graph'); setPanelOpen((v) => !v); }}>
+            <Settings2 /> {t('wf.globalConfig')}
+          </Button>
           <span className="text-muted-foreground text-xs">
             {t('wf.statCount', { n: nodes.length, m: edges.length })}
           </span>
@@ -1251,20 +1251,21 @@ export function WorkflowEditorPage() {
       {view === 'graph' ? (
         <div className="relative flex min-h-0 flex-1">
           <NodePalette onAdd={addAtViewCenter} />
-          {/* Floating global config panel: persistent top-left entry, collapsible; takes effect when a run is submitted */}
-          {panelOpen ? (
-            <div className="border-border bg-card/95 absolute left-56 top-2 z-30 w-96 rounded-xl border p-3 shadow-lg">
+          {/* 资源配置按需展开，默认不遮挡画布；矮视口中面板独立滚动。 */}
+          {panelOpen && (
+            <div className="workflow-resource-panel border-border bg-card absolute left-56 top-2 z-30 max-h-[calc(100%-1rem)] w-96 max-w-[calc(100%-15rem)] overflow-y-auto rounded-lg border p-4 shadow-lg [&_.grid]:grid-cols-2">
               <div className="flex w-full items-center justify-between">
-                <span className="text-foreground text-[13px] font-medium">{t('wf.globalConfig')}</span>
+                <span className="text-foreground text-base font-semibold">{t('wf.globalConfig')}</span>
                 <button
                   type="button"
-                  className="text-muted-foreground hover:text-foreground"
+                  aria-label={t('common.close')}
+                  className="text-muted-foreground hover:text-foreground inline-flex size-9 items-center justify-center rounded-md focus-visible:ring-2 focus-visible:ring-ring"
                   onClick={() => setPanelOpen(false)}
                 >
                   <ChevronLeft className="h-4 w-4" />
                 </button>
               </div>
-              <p className="text-muted-foreground mt-0.5 text-[11px]">
+              <p className="text-muted-foreground mt-1 text-xs leading-5">
                 {t('wf.globalConfigHint')}
               </p>
               <div className="mt-2">
@@ -1283,14 +1284,6 @@ export function WorkflowEditorPage() {
                 )}
               </div>
             </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setPanelOpen(true)}
-              className="border-border bg-card/95 text-muted-foreground hover:text-foreground absolute left-56 top-2 z-30 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] shadow"
-            >
-              <Settings2 className="h-3.5 w-3.5" /> {t('wf.globalConfig')}
-            </button>
           )}
           <NodeCanvas
             nodes={nodes}
@@ -1420,7 +1413,7 @@ export function WorkflowEditorPage() {
         baseConv={aiBaseConv}
         model={aiModel}
         apiKey={aiApiKey}
-        modelOptions={aiModelOptions}
+        modelGroups={aiModelGroups}
         onModelChange={(id) => { setAiModel(id); update('aiModel', id); }}
       />
 

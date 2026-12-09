@@ -1,6 +1,6 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
-/** Data source for the sidebar 'Recent' section: records across modules the operations the user actually performed (starting a new chat, launching a new deployment, ...), keeping at most MAX entries. Not a backend API because this is 'what this person recently did on this browser', a different source from the server task tables (/api/deploy etc.): those are the complete list of facts, this is only a navigation shortcut. Persisted in localStorage, survives reload. */
+/** Data source for the sidebar 'Recent' section: conversations the user actually chatted in (started a new chat, resumed one), keeping at most MAX entries. Not a backend API because this is 'what this person recently did on this browser', a different source from the server conversation table: those are the complete list of facts, this is only a navigation shortcut. Persisted in localStorage, survives reload. Task pages (train/deploy/...) used to record entries here too, but the section shows chats only since the user asked for it - task navigation lives in the module lists. */
 
 import { useSyncExternalStore } from 'react';
 
@@ -23,8 +23,12 @@ function load(): RecentItem[] {
     const raw = localStorage.getItem(KEY);
     const parsed = raw ? (JSON.parse(raw) as RecentItem[]) : [];
     if (!Array.isArray(parsed)) return [];
-    /* Legacy cleanup: chat entries persisted before chat navigation switched to ?conv= are dead links (path is bare /chat, so a click carries no target), and their message bodies were never persisted in the old version and cannot be recovered. Drop them rather than leave a no-op entry in the sidebar. */
-    const alive = parsed.filter((i) => !(i.id.startsWith('chat:') && !i.path.includes('?conv=')));
+    /* Legacy cleanup, one migration per shape: ① task-jump entries (train:/deploy:/export:/eval:/scripts:)
+       persisted while the section recorded cross-module operations - the section no longer renders them, so
+       keeping them would waste MAX slots forever; ② chat entries persisted before chat navigation switched to
+       ?conv= are dead links (path is bare /chat, so a click carries no target), and their message bodies were
+       never persisted in the old version and cannot be recovered. Both are dropped rather than left to rot. */
+    const alive = parsed.filter((i) => i.id.startsWith('chat:') && i.path.includes('?conv='));
     if (alive.length !== parsed.length) {
       try {
         localStorage.setItem(KEY, JSON.stringify(alive.slice(0, MAX)));

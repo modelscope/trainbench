@@ -5,6 +5,7 @@ import { useSearchParams, useNavigate } from 'react-router-dom';
 import { ArrowLeft, ChevronDown, ChevronUp, X } from 'lucide-react';
 import { Panel } from '@/components/TaskDetailShell';
 import { PageHeader } from '@/components/PageHeader';
+import { Column } from '@/components/Column';
 import { Button } from '@/components/ui/button';
 import { MultiLineChart, type ChartSeries } from '@/components/charts/MultiLineChart';
 import { fsTool } from '@/api/tools';
@@ -14,8 +15,11 @@ import { useT, type MessageKey } from '@/i18n';
 
 /** Train experiment compare page: select several tasks from the train list and compare metric curves (overlaid series), training args (key-union table with differing rows highlighted) and, for code-mode tasks, a code diff (first selected is the base, switchable). All data comes from GET /api/train (same source as the detail page); code is read through the fs tool from workspace/train-code/<id>.py (same channel as the new page's template backfill). */
 
-/** Compare series palette: --chart-1..5 cycling (ablations usually have 2-5 tasks) */
-const PALETTE = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)', 'var(--chart-5)'];
+/* Categorical palette, hues spread around the wheel (blue/orange/green/red/purple): the theme's chart-1..5 are
+   one blue-violet family in adjacent lightness steps — fine for single-series charts, indistinguishable when
+   overlaid as compare curves. These mid-tone hexes stay readable on both light and dark surfaces; chips,
+   per-series legends and lines all share colorOf. */
+const PALETTE = ['#3b82f6', '#f97316', '#10b981', '#ef4444', '#a855f7'];
 const colorOf = (i: number) => PALETTE[i % PALETTE.length];
 
 const STATUS_TEXT: Record<TrainTaskInfo['status'], MessageKey> = {
@@ -266,40 +270,44 @@ export function TrainComparePage() {
   /* Guidance state when not enough tasks are selected or all are invalid */
   if (loaded && tasks.length < 2) {
     return (
-      <div className="mx-auto max-w-3xl px-6 py-10">
+      <>
         <PageHeader
           title={tr('tcmp.title')}
           desc={tr('tcmp.descEmpty')}
           back={
-            <Button variant="ghost" size="sm" className="gap-1.5" onClick={() => navigate('/train')}>
+            <Button variant="ghost" size="sm" className="gap-1.5" onClick={() => navigate('/train/history')}>
               <ArrowLeft size={14} /> {tr('shell.backToList', { module: tr('nav.train') })}
             </Button>
           }
         />
-        <Panel title={tr('tcmp.pick')}>
-          <div className="text-muted-foreground py-6 text-center text-[13px]">
-            {ids.length === 0
-              ? tr('tcmp.emptyHint')
-              : `${tr('tcmp.urlTasks', { n: ids.length })}${missing.length ? tr('tcmp.missingSuffix') : ''}${tr('tcmp.notEnough')}`}
-          </div>
-        </Panel>
-      </div>
+        <Column className="pb-10">
+          <Panel title={tr('tcmp.pick')}>
+            <div className="text-muted-foreground py-6 text-center text-[13px]">
+              {ids.length === 0
+                ? tr('tcmp.emptyHint')
+                : `${tr('tcmp.urlTasks', { n: ids.length })}${missing.length ? tr('tcmp.missingSuffix') : ''}${tr('tcmp.notEnough')}`}
+            </div>
+          </Panel>
+        </Column>
+      </>
     );
   }
 
   const rows = paramRows(tasks);
 
   return (
-    <div className="mx-auto max-w-6xl px-6 py-8">
+    <>
       <PageHeader
+        wide
         title={tr('tcmp.title')}
         desc={tr('tcmp.desc')}
         back={
-          <Button variant="ghost" size="sm" className="gap-1.5" onClick={() => navigate('/train')}>
+          <Button variant="ghost" size="sm" className="gap-1.5" onClick={() => navigate('/train/history')}>
             <ArrowLeft size={14} /> {tr('shell.backToList', { module: tr('nav.train') })}
           </Button>
         }
       />
+      <Column wide className="pb-10">
 
       {/* Experiment chips: removable, diff baseline is switchable */}
       <div className="mb-4 flex flex-wrap items-center gap-2">
@@ -447,6 +455,7 @@ export function TrainComparePage() {
         </Panel>
       </div>
 
-    </div>
+      </Column>
+    </>
   );
 }

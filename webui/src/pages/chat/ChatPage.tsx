@@ -3,7 +3,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
-import { ArrowLeft, ArrowUp, Bot, ChevronRight, Columns2, FlaskConical, Globe, History, Loader2, Paperclip, ShieldAlert, Square, Terminal, Trash2, User, X } from 'lucide-react';
+import { ArrowLeft, ArrowUp, Bot, Check, ChevronDown, ChevronRight, Columns2, FlaskConical, Globe, History, Loader2, Paperclip, ShieldAlert, Square, Terminal, Trash2, User, X } from 'lucide-react';
 import { cn } from 'cn';
 import { toast } from 'sonner';
 import { PageHeader } from '@/components/PageHeader';
@@ -11,7 +11,7 @@ import { Column } from '@/components/Column';
 import { normalizeImage } from '@/components/attachments';
 /* Chain-of-thought/tool collapse cards and parameter formatting, shared with the page assistant panels */
 import { ThinkingBlock, ToolFold, fmtCallArgs } from '@/components/ChatBlocks';
-import { CheckboxGroup, SegmentedControl, SelectInput } from '@/components/FormField';
+import { SegmentedControl, SelectInput } from '@/components/FormField';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -27,11 +27,17 @@ import {
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog';
 import { Textarea } from '@/components/ui/textarea';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { contentHeight } from '@/layout/metrics';
 import { MODULES } from '@/theme/modules';
 import { features } from '@/config/features';
-import { deleteChat, pushChat, useChats, type ChatMeta } from '@/store/chats';
+import { deleteChat, pushChat, setChatMode, useChats, type ChatMeta } from '@/store/chats';
 import { pushRecent, removeRecent } from '@/store/recent';
 import { listModels, listMsModels, mergeMsModels, type ChatMessage, type ModelConfig, type ToolCall } from '@/api/models';
 import { RESEARCH_GUIDANCE, WEB_SEARCH_SYSTEM, WORKBENCH_GUIDE } from '@/agent/builtin';
@@ -62,10 +68,13 @@ import {
   resolvePageTool,
   deleteConv,
   moveConvBuckets,
+  newConvId,
 } from '@/api/turns';
 import { useSettings } from '@/settings/SettingsContext';
 import { useRemoteLoras } from '@/hooks/useRemoteListing';
 import { isTwinkleBaseUrl, remoteLoraOption } from '@/api/catalog';
+import { ModelPicker, type ModelGroup } from '@/components/ModelPicker';
+import { useChatModelGroups } from '@/hooks/useChatModelGroups';
 import { convTokens, fmtTokens } from '@/lib/tokenStats';
 import { translateHistoryMessages, type PanelTrCtx } from '@/api/translate';
 import { useTrCtx, useTrMap } from '@/hooks/useTrCtx';
@@ -107,7 +116,7 @@ function Chip({
       onClick={onClick}
       title={title}
       className={cn(
-        'h-7 rounded-full px-2.5 text-xs font-normal',
+        'h-9 rounded-lg px-3 text-sm font-normal',
         active && 'bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary font-medium',
       )}
     >
@@ -126,7 +135,7 @@ interface ComposerState {
   setCode: (v: boolean) => void;
   model: string;
   setModel: (v: string) => void;
-  modelOptions: { value: string; label: string }[];
+  modelGroups: ModelGroup[];
   /** Pending image attachments (data URLs); sent with the next message, then cleared */
   attachments: string[];
   addImages: (files: File[]) => void;
@@ -137,7 +146,7 @@ interface ComposerState {
   /** Stop requested but the stream has not ended yet: the button shows a spinner */
   stopping: boolean;
   onStop: () => void;
-  /** Session-level 'no approval' switch: when on, all later tool operations in this session (including training launch) run directly without approval cards. Component state only: refresh or session switch resets it to off */
+  /** 会话权限由 engine 保存与恢复，不改变原审批范围。 */
   noApproval: boolean;
   setNoApproval: (v: boolean) => void;
 }
@@ -149,7 +158,7 @@ function Composer({ big, state }: { big?: boolean; state: ComposerState }) {
     <div
       className={cn(
         'bg-card border-border w-full rounded-2xl border p-3.5',
-        big && 'max-w-[720px] shadow-lg',
+        big && 'max-w-[800px] shadow-lg',
       )}
     >
       {/* Height doesn't use antd's autoSize: the shadcn textarea has field-sizing-content and grows with content, so a single max-h equals the old maxRows. */}
@@ -164,7 +173,7 @@ function Composer({ big, state }: { big?: boolean; state: ComposerState }) {
           }
         }}
         className={cn(
-          'max-h-40 resize-none border-0 bg-transparent px-1.5 py-0.5 shadow-none focus-visible:ring-0 md:text-[15px]',
+          'max-h-40 resize-none border-0 bg-transparent px-1.5 py-0.5 text-sm shadow-none focus-visible:ring-0 md:text-sm',
           big ? 'min-h-12' : 'min-h-7',
         )}
       />
@@ -190,11 +199,11 @@ function Composer({ big, state }: { big?: boolean; state: ComposerState }) {
           ))}
         </div>
       )}
-      <div className="mt-2 flex items-center gap-2">
+      <div className="mt-2 flex flex-wrap items-center gap-2">
         {/* The upload button is a label wrapping a hidden input rather than a Button onClick: there is no reliable API to open the file picker programmatically (it must be triggered by a user gesture). Clearing value after selection lets the same image fire onChange again once removed and re-picked. */}
         <label
           title={t('chat.addImage')}
-          className="text-muted-foreground hover:bg-muted hover:text-foreground inline-flex size-7 cursor-pointer items-center justify-center rounded-full [&>svg]:size-4"
+          className="text-muted-foreground hover:bg-muted hover:text-foreground inline-flex size-9 cursor-pointer items-center justify-center rounded-lg [&>svg]:size-4"
         >
           <Paperclip />
           <input
@@ -210,29 +219,55 @@ function Composer({ big, state }: { big?: boolean; state: ComposerState }) {
         </label>
         <Chip active={state.web} onClick={() => state.setWeb(!state.web)} icon={<Globe />} label={t('chat.webSearch')} />
         <Chip active={state.code} onClick={() => state.setCode(!state.code)} icon={<FlaskConical />} label={t('nav.research')} />
-        <div className="ms-auto flex items-center gap-2">
-          {/* When there are no model configs, hold the slot and disable; an empty dropdown looks like a broken load */}
-          <SelectInput
+        {/* Width adapts to the model name: flex-1 (basis 0) lets the outer flex-wrap keep this group on the
+            same row regardless of the label length -- the group then fills the leftover space and the picker
+            shrinks (truncate) inside it under pressure, so a long model id never breaks the row */}
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-2">
+          {/* When there are no model configs the picker still opens: the trailing entry jumps to the token settings anchor instead of looking dead */}
+          <ModelPicker
             value={state.model}
             onChange={state.setModel}
-            options={state.modelOptions}
-            placeholder={t('assistant.noModel')}
-            disabled={state.modelOptions.length === 0}
-            className="text-muted-foreground h-7 max-w-56 w-auto gap-1.5 truncate border-0 px-2 text-xs shadow-none"
+            groups={state.modelGroups}
+            disabled={state.streaming}
+            className="h-9 w-auto max-w-full rounded-lg px-2.5 text-sm shadow-none"
           />
-          {/* Session-level approval bypass: long Research chains (serial read-only probes + training launch) are tedious to approve one by one. It only applies to the rest of this session and resets on refresh/switch; the capsule stays tinted while on. Sampling params live on the settings page */}
-          <Chip
-            active={state.noApproval}
-            onClick={() => state.setNoApproval(!state.noApproval)}
-            icon={<ShieldAlert />}
-            label={t('chat.noApproval')}
-            title={state.noApproval ? t('chat.noApprovalOn') : t('chat.noApprovalHint')}
-          />
+          {/* 权限只影响本会话工具审批，不授予额外系统访问权。 */}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className={cn(
+                  'text-foreground h-9 shrink-0 gap-1.5 rounded-lg px-2.5 text-sm font-normal',
+                  state.noApproval && 'bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary font-medium',
+                )}
+              >
+                <ShieldAlert />
+                {state.noApproval ? t('chat.approvalSkip') : t('chat.approvalRequired')}
+                <ChevronDown className="opacity-60" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-[240px]">
+              <DropdownMenuItem onClick={() => state.setNoApproval(false)}>
+                <span className="flex-1">{t('chat.approvalRequired')}</span>
+                {!state.noApproval && <Check size={14} />}
+              </DropdownMenuItem>
+              {/* The hint is this option's own second line: scoped inside the item, it cannot read as a caption for the whole menu */}
+              <DropdownMenuItem onClick={() => state.setNoApproval(true)} className="items-start">
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span>{t('chat.approvalSkip')}</span>
+                  <span className="mt-0.5 text-xs leading-5 font-normal text-muted-foreground">{t('chat.fullAccessHint')}</span>
+                </span>
+                {state.noApproval && <Check size={14} className="mt-0.5 shrink-0" />}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           {/* Send / stop button: switches to stop while streaming; without it a long generation or chained tool rounds can only be waited out. Stop goes through AbortController and keeps the deltas already received. Feedback trio: press scale (active:scale), breathing halo while streaming (ping), and a spinning 'stopping' state after click since abort takes effect with a delay (e.g. a running tool); the spinner makes 'accepted' visible on the button. */}
           {state.streaming ? (
             <Button
               size="icon"
-              className="bg-state-failed hover:bg-state-failed/90 relative size-8 rounded-full text-white transition-transform active:scale-90"
+              className="bg-state-failed hover:bg-state-failed/90 relative size-9 rounded-full text-white transition-transform active:scale-90"
               onClick={state.onStop}
               disabled={state.stopping}
               title={state.stopping ? t('chatPanel.stopping') : t('chatPanel.stopGen')}
@@ -249,9 +284,10 @@ function Composer({ big, state }: { big?: boolean; state: ComposerState }) {
           ) : (
             <Button
               size="icon"
-              className="size-8 rounded-full transition-transform active:scale-90"
+              className="size-9 rounded-full transition-transform active:scale-90"
               onClick={state.onSend}
               title={t('chat.send')}
+              aria-label={t('chat.send')}
             >
               <ArrowUp />
             </Button>
@@ -761,6 +797,10 @@ export function ChatPage() {
 
   /* Restore the conversation's primary column: keep the selected bucket if it has messages (manual switches and model-change moves are respected); otherwise select the bucket with the most messages. On refresh the convParam effect runs before the fetch (turns still empty), so the restore is redone by pullServerTurns once the server buckets arrive; otherwise single mode would stay on the default model and show an empty column while the messages sit in another model's bucket */
   const restoreBucketModel = (conv: string, buckets: Record<string, ChatMessage[]>) => {
+    /* Reopen the chat in its last used layout: compare chats come back as multi-column with the recorded combination (a re-pick had replaced it), single chats come back single even if the visit ended mid-compare. Runs before the early return: the bucket check below only picks which single column to show */
+    const meta = chats.find((c) => c.id === conv);
+    setCompare(meta?.mode === 'compare');
+    if (meta?.mode === 'compare' && meta.models?.length) setModels(meta.models);
     if ((buckets[single] ?? []).length) return;
     let best = '';
     let bestLen = 0;
@@ -872,9 +912,10 @@ export function ChatPage() {
         ]);
         if (ms) setMsModelIds(new Set(ms.models.map((m) => m.model)));
         const merged = mergeMsModels(ms, configs);
-        setModelConfigs(merged);
-        setSingle((prev) => prev || ms?.default || merged[0]?.id || '');
-        setModels((prev) => (prev.length ? prev : merged.slice(0, 2).map((c) => c.id)));
+        setModelConfigs(merged.models);
+        const available = merged.models.filter((c) => c.alive !== false);
+        setSingle((prev) => prev || merged.default || available[0]?.id || '');
+        setModels((prev) => (prev.length ? prev : available.slice(0, 2).map((c) => c.id)));
       } catch (e) {
         toast.error(String(e));
       }
@@ -890,7 +931,7 @@ export function ChatPage() {
       });
   }, []);
 
-  const modelOptions = ids.map((m) => ({ value: m, label: m }));
+  const modelGroups = useChatModelGroups(modelConfigs);
   /* LoRA candidates follow the selected model: a LoRA only loads on its own base. A pick that no
      longer matches the model (switched afterwards) is not sent. */
   const loraOptions = useMemo(() => {
@@ -1101,7 +1142,7 @@ export function ChatPage() {
     /* Image-only messages are valid: text may be empty, but there must be at least one image or some text */
     if ((!text && !attachments.length) || streaming || sending.current) return false;
     const targets = preset?.modelId ? [preset.modelId] : compare ? models : [single];
-    if (!targets.length) {
+    if (!targets.length || targets.some((x) => !x) || (!preset && targets.some((x) => !modelConfigs.some((c) => c.id === x && c.alive !== false)))) {
       toast.error(compare ? t('chat.errCompareModels') : t('chat.errPickModel'));
       return false;
     }
@@ -1114,7 +1155,7 @@ export function ChatPage() {
     /* Send the session token when the target columns include an MS login default model (same auth rule as page-side at the engine proxy) */
     const apiKey = targets.some((x) => needsToken(x)) ? token : undefined;
     /* With no conversation (hero first send / right after 'New chat') create one titled from the first sentence; continuing only refreshes the time */
-    const conv = activeConv || `c${Date.now().toString(36)}`;
+    const conv = activeConv || newConvId();
     if (!activeConv) setActiveConv(conv);
     /* The send side keeps 'URL <-> current conversation' in sync: if the URL lags behind activeConv it is rewritten (replace: address only, no history entry). SSE subscription and the convParam restore chain are both keyed on the URL, so a stale URL leaves the turn unwatched: it still runs and persists on the server while the page receives no increments (button state is restored by the sync event after subscribing). The convParam effect's if branch is idempotent with the setActiveConv/setStarted here, so send state is not reset */
     if (convParam !== conv) setSearchParams({ conv }, { replace: true });
@@ -1124,6 +1165,8 @@ export function ChatPage() {
         : text
       : t('chat.imageTitle', { n: attachments.length });
     pushChat(conv, title);
+    /* A compare first-send opens a compare chat: record the mode + combination so reopening restores the columns (a later re-pick replaces them) */
+    if (compare) setChatMode(conv, 'compare', models);
     setStarted(true);
     /* Synthesized messages do not clear the user's draft and attachments (they stay in the composer for the next normal send) */
     if (!preset) {
@@ -1491,7 +1534,7 @@ export function ChatPage() {
     setCode,
     model: single,
     setModel: switchModel,
-    modelOptions,
+    modelGroups,
     attachments,
     addImages,
     removeAttachment,
@@ -1553,18 +1596,33 @@ export function ChatPage() {
           </div>
           <div className="text-foreground text-[26px] font-semibold">{t('chat.heroTitle')}</div>
         </div>
-        {/* The history entry sits above the input on the right (half the outer rhythm as spacing to group them), aligned to the input width. No placeholder without history; the home page stays a single clean input. */}
-        <div className="flex w-full max-w-[720px] flex-col items-center gap-3">
-          {chats.length > 0 && (
-            <div className="flex w-full justify-end">
-              <Button
-                variant="ghost"
-                size="sm"
-                className="text-muted-foreground hover:text-foreground h-7 gap-1.5 px-2.5 text-xs font-normal"
-                onClick={() => setStarted(true)}
-              >
-                <History size={13} /> {t('chat.history')}
-              </Button>
+        {/* Entries sit above the input on the right (half the outer rhythm as spacing to group them), aligned to the input width. 'Compare' opens the compare composer straight away -- the toggle previously lived only on the in-conversation header, so the hero had no direct compare entry and starting a comparison meant entering a past conversation first. 'History' appears once there is history; with neither, the home page stays a single clean input. */}
+        <div className="flex w-full max-w-[800px] flex-col items-center gap-3">
+          {(features.chatCompare || chats.length > 0) && (
+            <div className="flex w-full justify-end gap-1.5">
+              {features.chatCompare && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-muted-foreground hover:text-foreground h-7 gap-1.5 px-2.5 text-xs font-normal"
+                  onClick={() => {
+                    setCompare(true);
+                    setStarted(true);
+                  }}
+                >
+                  <Columns2 size={13} /> {t('chat.compare')}
+                </Button>
+              )}
+              {chats.length > 0 && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-muted-foreground hover:text-foreground h-7 gap-1.5 px-2.5 text-xs font-normal"
+                  onClick={() => setStarted(true)}
+                >
+                  <History size={13} /> {t('chat.history')}
+                </Button>
+              )}
             </div>
           )}
           <Composer big state={composer} />
@@ -1592,7 +1650,7 @@ export function ChatPage() {
 
   // In conversation: left session list + right conversation area
   return (
-    <>
+    <div className="flex h-full min-h-0 flex-col">
       <PageHeader
         module={mod}
         wide
@@ -1612,7 +1670,12 @@ export function ChatPage() {
           features.chatCompare ? (
             <SegmentedControl
               value={compare ? 'compare' : 'single'}
-              onChange={(v) => setCompare(v === 'compare')}
+              onChange={(v) => {
+                const next = v === 'compare';
+                setCompare(next);
+                /* The chat remembers the last used layout: flipping the toggle rewrites the record (back to single keeps the combination for a later flip) */
+                if (activeConv) setChatMode(activeConv, next ? 'compare' : 'single', next ? models : undefined);
+              }}
               options={[
                 { value: 'single', label: t('chat.single') },
                 {
@@ -1629,9 +1692,9 @@ export function ChatPage() {
         }
       />
 
-      {/* 74px is the header strip above. The whole page fits into the same wide Column as the header so the 'Chat' title, the session list on the left and the chat area on the right align strictly on the left; the header block position matches form pages like 'New Training'. Header and body sharing one column is a site-wide rule (same as ConfigFormShell). */}
-      <Column wide>
-      <div className="flex" style={{ height: contentHeight(74) }}>
+      {/* 会话区占用页头之外的剩余空间，不依赖固定的页头高度。 */}
+      <Column wide className="min-h-0 flex-1">
+      <div className="flex h-full min-h-0">
         <ConversationList
           chats={chats}
           activeConv={activeConv}
@@ -1650,7 +1713,18 @@ export function ChatPage() {
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <span className="text-muted-foreground text-[13px]">{t('chat.compareModels')}</span>
                 {/* Checkboxes rather than a multiple dropdown: with only 5 options, ticking is fewer steps. max=3 is a layout limit; more columns make each too narrow to read a full answer. */}
-                <CheckboxGroup value={models} onChange={setModels} options={modelOptions} max={3} />
+                <ModelPicker
+                  groups={modelGroups}
+                  values={models}
+                  onValuesChange={(vals) => {
+                    setModels(vals);
+                    /* Re-picking replaces the recorded combination right away, so the chat reopens with the new columns even if the send never happens */
+                    if (activeConv) setChatMode(activeConv, 'compare', vals);
+                  }}
+                  max={3}
+                  disabled={streaming}
+                  className="w-72"
+                />
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Badge variant="outline" className="cursor-help">
@@ -1661,8 +1735,8 @@ export function ChatPage() {
                 </Tooltip>
               </div>
             ) : (
-              <div className="flex items-center gap-2">
-                <SelectInput value={single} onChange={switchModel} options={modelOptions} className="w-80" />
+              <div className="flex flex-wrap items-center gap-2">
+                <ModelPicker value={single} onChange={switchModel} groups={modelGroups} disabled={streaming} className="w-80 max-w-full" />
                 {/* twinkle-server LoRA: only the remote checkpoints trained on the selected base; the first entry is the bare model */}
                 {loraOptions.length > 0 && (
                   <SelectInput
@@ -1672,7 +1746,7 @@ export function ChatPage() {
                       setLoraUri(v === NO_LORA ? '' : v);
                     }}
                     options={[{ value: NO_LORA, label: t('chat.noLora') }, ...loraOptions]}
-                    className="w-72"
+                    className="w-72 max-w-full"
                   />
                 )}
                 {/* Research status badge doubling as panel toggle: opens an inline research record + event stream inside the chat area */}
@@ -1891,6 +1965,6 @@ export function ChatPage() {
         </div>
       </div>
       </Column>
-    </>
+    </div>
   );
 }

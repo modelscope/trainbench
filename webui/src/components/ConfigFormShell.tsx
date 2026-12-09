@@ -8,11 +8,22 @@ import { Hint } from './Hint';
 import { PageHeader } from './PageHeader';
 import { Column } from './Column';
 import { Panel } from './TaskDetailShell';
+import { AdvancedSection } from './AdvancedSection';
+import { CopyText } from './CopyText';
 import { Button } from './ui/button';
 import { PageAssistant, type ConfigField } from './PageAssistant';
 import { useSettings } from '@/settings/SettingsContext';
 import { useT } from '@/i18n';
 import type { ModuleMeta } from '@/theme/modules';
+
+export interface ConfigSection {
+  title: string;
+  hint?: ReactNode;
+  extra?: ReactNode;
+  content: ReactNode;
+  advanced?: boolean;
+  configured?: number;
+}
 
 /** Shell of the create-task pages: form sections on the left, a preview of what will run on the right. The preview shows the exact run.sh that lands in the task directory. Sections reuse the detail page's Panel so one content block has one look across the app. The AI assistant is wired here once rather than in each of the four create pages - they differ only in which fields they expose, while opening the drawer, preferences and writing proposals back are identical. */
 export function ConfigFormShell({
@@ -32,11 +43,12 @@ export function ConfigFormShell({
   assistantConv,
   assistantModel,
   onSubmit,
+  hideBack,
 }: {
   module: ModuleMeta;
   title: string;
   desc?: string;
-  sections: Array<{ title: string; hint?: ReactNode; extra?: ReactNode; content: ReactNode }>;
+  sections: ConfigSection[];
   preview: string;
   side?: ReactNode;
   warning?: string;
@@ -57,6 +69,8 @@ export function ConfigFormShell({
   assistantModel?: string;
   /** Real submit action: when provided, the assistant gets the submit_form tool (triggered after heavy approval). A returned string is the failure reason (fed back to the model); null/undefined = success */
   onSubmit?: () => string | null | undefined | Promise<string | null | undefined>;
+  /** Omit the 'back to list' link: for a module whose create form IS its home page (train), the list is a sibling tab, so a back link to itself is meaningless */
+  hideBack?: boolean;
 }) {
   const navigate = useNavigate();
   const { settings } = useSettings();
@@ -77,13 +91,15 @@ export function ConfigFormShell({
         desc={desc}
         wide
         back={
-          <button
-            type="button"
-            onClick={() => navigate(module.path)}
-            className="text-muted-foreground hover:text-foreground mb-0.5 inline-flex cursor-pointer items-center gap-1 text-[12.5px] transition-colors"
-          >
-            <ArrowLeft size={12} /> {t('shell.backToList', { module: t(module.label) })}
-          </button>
+          !hideBack ? (
+            <button
+              type="button"
+              onClick={() => navigate(module.path)}
+              className="text-muted-foreground hover:text-foreground mb-0.5 inline-flex cursor-pointer items-center gap-1 text-[12.5px] transition-colors"
+            >
+              <ArrowLeft size={12} /> {t('shell.backToList', { module: t(module.label) })}
+            </button>
+          ) : undefined
         }
         extra={
           <>
@@ -104,32 +120,32 @@ export function ConfigFormShell({
       />
 
       {/* Body and header share one Column (wide 1240 + px-8) so the title, alert bar and section cards align strictly on the left; the width rule has a single source, the Column */}
-      <Column wide className="pt-1 pb-8">
-        <div className="flex items-start gap-5">
-          <div className="flex min-w-0 flex-1 flex-col gap-4">
+      <Column wide className="pt-6 pb-8">
+        <div className="config-layout grid items-start gap-6">
+          <div className="flex min-w-0 flex-col gap-5">
             {warning && (
               <div className="border-state-paused/25 bg-state-paused/8 text-foreground flex items-start gap-2.5 rounded-md border px-3.5 py-2.5 text-[13px] leading-5">
                 <TriangleAlert size={14} className="text-state-paused mt-0.5 flex-none" />
                 {warning}
               </div>
             )}
-            {sections.map((s) => (
-              <Panel key={s.title} title={s.title} hint={s.hint} extra={s.extra}>
+            {sections.map((s) => s.advanced ? (
+              <AdvancedSection key={s.title} title={s.title} configured={s.configured} className="rounded-lg border bg-card px-5">
                 {s.content}
-              </Panel>
+              </AdvancedSection>
+            ) : (
+              <Panel key={s.title} title={s.title} hint={s.hint} extra={s.extra}>{s.content}</Panel>
             ))}
           </div>
 
           {/* Only pages with a side panel switch to 'inner scroll on the right column'; other new pages keep the original layout */}
-          <div className={side
-            ? 'sticky top-4 flex max-h-[calc(100vh-2rem)] w-[420px] flex-none flex-col gap-4 overflow-y-auto'
-            : 'sticky top-4 w-[420px] flex-none'}>
+          <aside className="config-sidebar flex min-w-0 flex-col gap-5">
             <div className="flex-none">
-              <Panel title={t('shell.willRun')}>
-              {/* whitespace-pre-wrap instead of horizontal scrolling: the preview is for reading, so when the command is long, wrapping shows the whole content. What gets copied is the real run.sh in the task directory, not this preview. */}
-              <div className="bg-muted/60 text-foreground max-h-[420px] overflow-auto rounded-md p-3 font-mono text-xs leading-[19px] break-all whitespace-pre-wrap">
+              <Panel title={t('shell.willRun')} extra={<CopyText text={preview}>{t('copy.copy')}</CopyText>}>
+              {/* 保留参数与路径的完整行，长命令可横向滚动并完整复制。 */}
+              <pre className="bg-muted/50 text-foreground max-h-[320px] overflow-auto rounded-lg p-4 font-mono text-xs leading-6 whitespace-pre">
                 {preview}
-              </div>
+              </pre>
               {extraArgs !== undefined && onExtraArgsChange && (
                 <div className="mt-3 border-t pt-3">
                   <div className="text-foreground mb-1.5 text-[13px] font-medium">{t('shell.extraArgs')}</div>
@@ -152,8 +168,8 @@ export function ConfigFormShell({
               </div>
               </Panel>
             </div>
-            {side && <div className="flex-none">{side}</div>}
-          </div>
+            {side && <div className="min-w-0">{side}</div>}
+          </aside>
         </div>
       </Column>
 

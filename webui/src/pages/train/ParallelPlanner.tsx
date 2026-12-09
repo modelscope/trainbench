@@ -370,12 +370,14 @@ export function ParallelPlanner({
                 const flagText = g.kind === 'vllm'
                   ? `--vllm_data_parallel_size ${draft.vllmDims.dp}${draft.vllmDims.tp > 1 ? ` · --vllm_tensor_parallel_size ${draft.vllmDims.tp}` : ''}${draft.vllmDims.pp > 1 ? ` · --vllm_pipeline_parallel_size ${draft.vllmDims.pp}` : ''}`
                   : `--${g.flag} ${specToString(spec) ?? t('planner.specFlagDefault')}`;
-                /* transformers renders only available dims; megatron the full set minus ul - ulysses is transformers-only (device_mesh marks it transformers only) and a dead dim under megatron */
-                const dims = DIM_TABLE.filter((d) => (backend === 'megatron' ? d.key !== 'ul' : d.tf));
+                /* transformers renders only available dims; megatron the full set minus ul - ulysses is transformers-only (device_mesh marks it transformers only) and a dead dim under megatron. Restricted meshes such as sampler teachers further narrow this to tp/dp. */
+                const dims = DIM_TABLE.filter((d) => g.dims
+                  ? g.dims.includes(d.key)
+                  : (backend === 'megatron' ? d.key !== 'ul' : d.tf));
                 /* Derived card count over-budget warning: this group's usage + other groups' usage > card pool */
                 const overPool = g.cards * Math.max(1, g.count) + othersCards(g) > pool;
                 return (
-                  <div key={g.key} className="border-border/60 rounded-lg border p-3" style={{ borderLeft: `3px solid ${g.color}` }}>
+                  <div key={g.key} className="rounded-lg border p-3" style={{ borderColor: `color-mix(in oklab, ${g.color} 25%, var(--border))`, background: `color-mix(in oklab, ${g.color} 4%, var(--card))` }}>
                     {/* One-row header: group name + GPU count + description on the left, flag preview on the right (truncated when long, full text on hover) */}
                     <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                       <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
@@ -420,16 +422,6 @@ export function ParallelPlanner({
                             onChange={(v) => setSpec(g.key, d.key, v)}
                           />
                         ))}
-                        {backend === 'transformers' && g.key === 'model' && (
-                          <div className="col-span-2 flex items-center gap-1">
-                            <span className="text-muted-foreground w-10 font-mono text-[11px]">ZeRO</span>
-                            <SegmentedControl
-                              value={String(draft.zero)}
-                              onChange={(v) => setDraft({ ...draft, zero: Number(v) as ParallelPlan['zero'] })}
-                              options={[0, 1, 2, 3].map((z) => ({ value: String(z), label: String(z) }))}
-                            />
-                          </div>
-                        )}
                       </div>
                     )}
                   </div>

@@ -869,7 +869,12 @@ export function useFlowAiChat({
     const r = await submitTurn(conv, {
       text,
       models: [model],
-      system: [replyLanguageSystem(locale), `${ASSISTANT_SYSTEM_PROMPT}\n\n${focus}Current graph:\n${graphContextText(ctxNow, t)}`],
+      system: [
+        replyLanguageSystem(locale),
+        `${ASSISTANT_SYSTEM_PROMPT}\n\n${focus}Current graph:\n${graphContextText(ctxNow, t)}`,
+        /* Repeat the language instruction at the end (same as ChatPage): a mostly-English system body must not skew the output language */
+        replyLanguageSystem(locale),
+      ],
       tools: [],
       pageTools,
       /* MS default model is not in models.json: the token is handed to the engine with each turn (x-swift-api-key header) */

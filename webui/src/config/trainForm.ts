@@ -5,7 +5,7 @@ import type { MessageKey } from '@/i18n';
 
 export type Tuner = 'lora' | 'full' | 'trainable_tokens';
 
-/* v5 exposes only three training commands: sft / pt / rl. dpo, grpo, gkd etc. are not standalone commands but algorithm variants of `swift rl --rl_type <t>` — the 12-value RLConfig.rl_type Literal, shown in three family groups. */
+/* v5 exposes only three training commands: sft / pt / rl. dpo, grpo, gkd etc. are not standalone commands but algorithm variants of `swift rl --rl_type <t>` — the RLConfig.rl_type Literal, shown in three family groups. */
 export type TaskType = 'sft' | 'pt' | 'rl';
 
 export const TASK_TYPE_DESC: Record<TaskType, MessageKey> = {
@@ -34,15 +34,24 @@ export const RL_TYPE_OPTIONS: { group: MessageKey; items: { value: string; label
       { value: 'rft', label: 'rft', labelKey: 'rlg.rft' },
     ],
   },
-  { group: 'rlg.distill', items: [
-    { value: 'gkd', label: 'gkd' },
-    { value: 'opsd', label: 'opsd' },
-    { value: 'mopd', label: 'mopd' },
-  ] },
+  { group: 'rlg.distill', items: [{ value: 'gkd', label: 'gkd' }] },
 ];
 
 /* Online RL families: rollout runs in a separate sampler group (actor/sampler dual-group GPU assignment); offline families (dpo/kto/orpo/cpo/simpo/rm) have no sampler and need a single group. Keep in sync with the online set in swift/dev/cli/rl.py. */
-export const ONLINE_RL_TYPES = ['grpo', 'ppo', 'rft', 'gkd', 'opsd', 'mopd'];
+export const ONLINE_RL_TYPES = ['grpo', 'ppo', 'rft', 'gkd'];
+
+/* Preference families read the row's rejected side (or KTO's unpaired label), so a plain SFT dataset cannot train them. */
+const PREFERENCE_RL_TYPES = ['dpo', 'kto', 'orpo', 'cpo', 'simpo', 'rm'];
+
+/** Whether a registry dataset can train this shape, judged by swift's own loader tags (rlhf = chosen/rejected rows, kto = unpaired label rows). Only narrows the dropdown: free input still accepts anything. */
+export function datasetFits(tags: string[], taskType: TaskType, rlType: string): boolean {
+  if (taskType !== 'rl') return true;
+  if (rlType === 'kto') return tags.includes('kto');
+  if (PREFERENCE_RL_TYPES.includes(rlType)) return tags.includes('rlhf');
+  return !tags.includes('rlhf') && !tags.includes('kto');
+}
+
+export type ParamValues = Record<string, string | number | boolean>;
 
 /** One important form param: key = CLI flag name (backend params turn into --key value verbatim). wide = full-row long input (system prompt, teacher_model list); the rest go into a three-column grid — numeric params take one cell with the CLI default shown as grey placeholder text, empty means CLI default. kind 'list' = List[str] flag (teacher_model): the value is space-joined into params and the backend splits it back into multiple argv (HfArgumentParser nargs behavior). */
 export interface ParamField {
@@ -53,10 +62,14 @@ export interface ParamField {
   placeholder?: string;
   /** i18n key used when the placeholder is descriptive text (takes precedence over placeholder) */
   placeholderKey?: MessageKey;
+  /** 明确的默认/推荐值，不从示例 placeholder 推断。 */
+  defaultValue?: string | number | ((tuner: Tuner) => string | number);
   kind: 'number' | 'text' | 'bool' | 'list' | 'select' | 'password';
   wide?: boolean;
   /** Options when kind='select'; value is the CLI flag value, label shown verbatim when labelKey is missing */
   options?: { value: string; label: string; labelKey?: MessageKey }[];
+  /** Conditional form surface; command assembly uses the same predicate. */
+  visibleWhen?: (params: ParamValues) => boolean;
 }
 
 /* Default server address when training is locked to remote in expo mode (TRAINBENCH_MODE=expo): the expo host never runs training itself and always submits to the remote twinkle-server. */
@@ -109,7 +122,14 @@ export const TRAIN_PARAMS: { group: MessageKey; fields: ParamField[] }[] = [
     group: 'tf.groupSeq',
     fields: [
       { key: 'torch_dtype', label: 'tf.dtype', kind: 'text', placeholder: 'bfloat16' },
-      { key: 'max_length', label: 'tf.maxLength', kind: 'number', placeholder: '2048' },
+      /* Ladder rather than a stepper: nobody tunes sequence length by 1, and every value here is a preset the CLI accepts */
+      {
+        key: 'max_length',
+        label: 'tf.maxLength',
+        kind: 'select',
+        defaultValue: 2048,
+        options: ['2048', '4096', '8192', '16384'].map((v) => ({ value: v, label: v })),
+      },
       { key: 'system', label: 'tf.system', kind: 'text', wide: true, placeholderKey: 'tf.systemPh' },
     ],
   },
@@ -118,28 +138,28 @@ export const TRAIN_PARAMS: { group: MessageKey; fields: ParamField[] }[] = [
     fields: [
       { key: 'streaming', label: 'tf.streaming', kind: 'bool', hint: 'tf.streamingHint' },
       { key: 'lazy_tokenize', label: 'tf.lazyTokenize', kind: 'bool', hint: 'tf.lazyTokenizeHint' },
-      { key: 'split_dataset_ratio', label: 'tf.splitRatio', kind: 'number', hint: 'tf.splitRatioHint', placeholder: '0' },
-      { key: 'dataset_num_proc', label: 'tf.numProc', kind: 'number', hint: 'tf.numProcHint', placeholder: '1' },
-      { key: 'shuffle_buffer_size', label: 'tf.shuffleBuffer', kind: 'number', hint: 'tf.shuffleBufferHint', placeholder: '1000' },
+      { key: 'split_dataset_ratio', label: 'tf.splitRatio', kind: 'number', hint: 'tf.splitRatioHint', defaultValue: 0 },
+      { key: 'dataset_num_proc', label: 'tf.numProc', kind: 'number', hint: 'tf.numProcHint', defaultValue: 1 },
+      { key: 'shuffle_buffer_size', label: 'tf.shuffleBuffer', kind: 'number', hint: 'tf.shuffleBufferHint', defaultValue: 1000 },
     ],
   },
   {
     group: 'tf.groupHparam',
     fields: [
-      { key: 'learning_rate', label: 'tf.lr', kind: 'text', placeholder: 'lora 1e-4 / full 1e-5' },
-      { key: 'num_train_epochs', label: 'tf.epochs', kind: 'number', placeholder: '3' },
-      { key: 'per_device_train_batch_size', label: 'tf.batch', kind: 'number', placeholder: '1' },
-      { key: 'gradient_accumulation_steps', label: 'tf.gradAccum', kind: 'number', placeholder: '16' },
-      { key: 'warmup_ratio', label: 'tf.warmup', kind: 'text', placeholder: '0.05' },
+      { key: 'learning_rate', label: 'tf.lr', kind: 'text', defaultValue: (tuner) => tuner === 'full' ? '1e-5' : '1e-4' },
+      { key: 'num_train_epochs', label: 'tf.epochs', kind: 'number', defaultValue: 3 },
+      { key: 'per_device_train_batch_size', label: 'tf.batch', kind: 'number', defaultValue: 1 },
+      { key: 'gradient_accumulation_steps', label: 'tf.gradAccum', kind: 'number', defaultValue: 1 },
+      { key: 'warmup_ratio', label: 'tf.warmup', kind: 'text', defaultValue: 0 },
       { key: 'packing', label: 'tf.packing', kind: 'bool', hint: 'tf.packingHint' },
     ],
   },
   {
     group: 'tf.groupSave',
     fields: [
-      { key: 'save_steps', label: 'tf.saveSteps', kind: 'number', placeholder: '500' },
-      { key: 'save_total_limit', label: 'tf.saveLimit', kind: 'number', placeholder: '2' },
-      { key: 'logging_steps', label: 'tf.logSteps', kind: 'number', placeholder: '5' },
+      { key: 'save_steps', label: 'tf.saveSteps', kind: 'number', defaultValue: 500 },
+      { key: 'save_total_limit', label: 'tf.saveLimit', kind: 'number', placeholderKey: 'tn.optionalPh' },
+      { key: 'logging_steps', label: 'tf.logSteps', kind: 'number', defaultValue: 5 },
     ],
   },
 ];
@@ -154,12 +174,12 @@ export const COMMON_TARGET_MODULES = [
 
 /** LoRA-specific params (shown when tuner=lora; the tuner field maps to the dev-side `--tuner`) */
 export const LORA_PARAMS: ParamField[] = [
-  { key: 'lora_rank', label: 'tf.loraRank', kind: 'number', placeholder: '8' },
-  { key: 'lora_alpha', label: 'tf.loraAlpha', kind: 'number', placeholder: '32' },
-  { key: 'target_modules', label: 'tf.targetModules', kind: 'text', wide: true, hint: 'tf.targetModulesHint', placeholderKey: 'tf.targetModulesPh' },
+  { key: 'lora_rank', label: 'tf.loraRank', kind: 'number', defaultValue: 8 },
+  { key: 'lora_alpha', label: 'tf.loraAlpha', kind: 'number', defaultValue: 32 },
+  { key: 'target_modules', label: 'tf.targetModules', kind: 'text', wide: true, defaultValue: 'all-linear', hint: 'tf.targetModulesHint', placeholderKey: 'tf.targetModulesPh' },
 ];
 
-/* Online RL (grpo/ppo/rft) reward channels and sampling-engine knobs. At least one reward channel is a hard CLI validation rule (ValueError without one). vllm_gpu_memory_utilization is a first-class knob in colocate mode (the default 0.9 starves training memory). generation_batch_size controls the prompt count per rollout batch — the framework derives it from the training batch (spanning several optimizer steps) and it must never fall back to one batch over the whole dataset (seen: 5000 rows x8 samples in the first batch, hours of generation with zero training logs, looking hung). Values mix rule names and model ids (space-separated List); weights/companion fields (orm_weights, adapters) are long-tail and go through extra args. */
+/* Online RL (grpo/ppo/rft) reward channels and sampling-engine knobs. GRPO requires at least one reward channel or teacher signal (ValueError without one). vllm_gpu_memory_utilization is a first-class knob in colocate mode (the default 0.9 starves training memory). generation_batch_size controls the prompt count per rollout batch — the framework derives it from the training batch (spanning several optimizer steps) and it must never fall back to one batch over the whole dataset (seen: 5000 rows x8 samples in the first batch, hours of generation with zero training logs, looking hung). Values mix rule names and model ids (space-separated List); weights/companion fields (orm_weights, adapters) are long-tail and go through extra args. */
 export const ONLINE_RL_PARAMS: ParamField[] = [
   { key: 'orm', label: 'tf.orm', kind: 'list', wide: true, hint: 'tf.ormHint', placeholderKey: 'tf.ormPh' },
   { key: 'prm', label: 'tf.prm', kind: 'list', wide: true, hint: 'tf.prmHint', placeholderKey: 'tf.prmPh' },
@@ -167,7 +187,7 @@ export const ONLINE_RL_PARAMS: ParamField[] = [
   { key: 'generation_batch_size', label: 'tf.genBatch', kind: 'number', hint: 'tf.genBatchHint', placeholderKey: 'tf.genBatchPh' },
 ];
 
-/* Per-algorithm RL params (RLConfig section mirror, key = flag name). Only the top knobs of each section that visibly change behavior; long-tail (CHORD, f-divergence, importance-sampling layers, etc.) goes through the extra args ("will be executed"). Two structural facts: opsd is self-distillation (teacher = the policy's own privileged prompt view), has no teacher_model and rejects beta; teacher_model exists only for gkd (exactly one) and mopd (multiple). */
+/* Per-algorithm RL params (RLConfig section mirror, key = flag name). Only the top knobs of each section that visibly change behavior; long-tail (CHORD, f-divergence, importance-sampling layers, etc.) goes through the extra args ("will be executed"). GKD accepts one or more teacher_model entries; multiple teachers require teacher_tags. A same-model LoRA teacher reuses the policy's base view, while full tuning loads a frozen teacher. */
 export const RL_PARAMS: Record<string, ParamField[]> = {
   dpo: [
     { key: 'beta', label: 'tf.beta', kind: 'number', hint: 'tf.betaHint', placeholder: '0.1' },
@@ -221,36 +241,72 @@ export const RL_PARAMS: Record<string, ParamField[]> = {
   ],
   gkd: [
     { key: 'teacher_model', label: 'tf.teacherModel', kind: 'list', wide: true, hint: 'tf.teacherModelHint' },
+    {
+      key: 'teacher_backend', label: 'tf.teacherBackend', kind: 'select', defaultValue: 'sampler',
+      options: [{ value: 'sampler', label: 'sampler' }, { value: 'model', label: 'model' }],
+      hint: 'tf.teacherBackendHint',
+    },
+    {
+      key: 'gkd_logits_topk', label: 'tf.gkdLogitsTopk', kind: 'number',
+      hint: 'tf.gkdLogitsTopkHint', placeholder: '8',
+    },
+    { key: 'teacher_tags', label: 'tf.teacherTags', kind: 'text', wide: true, hint: 'tf.teacherTagsHint', placeholder: '[["math"],["code"]]' },
+    { key: 'teacher_tag_key', label: 'tf.teacherTagKey', kind: 'text', hint: 'tf.teacherTagKeyHint', placeholder: 'dataset' },
     { key: 'distill_temperature', label: 'tf.distillTemp', kind: 'number', hint: 'tf.distillTempHint', placeholder: '0.9' },
     { key: 'sft_alpha', label: 'tf.sftAlpha', kind: 'number', hint: 'tf.sftAlphaHint', placeholder: '0' },
     { key: 'lmbda', label: 'tf.lmbda', kind: 'number', hint: 'tf.lmbdaHint', placeholder: '0.5' },
-    { key: 'offload_teacher_model', label: 'tf.offloadTeacher', kind: 'bool', hint: 'tf.offloadTeacherHint' },
-  ],
-  opsd: [
-    { key: 'distill_temperature', label: 'tf.distillTemp', kind: 'number', placeholder: '0.9' },
-    { key: 'lmbda', label: 'tf.lmbda', kind: 'number', hint: 'tf.opsdLmbdaHint', placeholder: '1' },
-    { key: 'opsd_reverse', label: 'tf.opsdReverse', kind: 'bool', hint: 'tf.opsdReverseHint', placeholder: '' },
-  ],
-  mopd: [
-    { key: 'teacher_model', label: 'tf.teacherModels', kind: 'list', wide: true, hint: 'tf.teacherModelsHint' },
-    { key: 'teacher_weights', label: 'tf.teacherWeights', kind: 'text', wide: true, hint: 'tf.teacherWeightsHint', placeholderKey: 'tf.teacherWeightsPh' },
-    { key: 'auxiliary_placement', label: 'tf.auxPlacement', kind: 'text', hint: 'tf.auxPlacementHint', placeholder: 'pack' },
-    { key: 'distill_temperature', label: 'tf.distillTemp', kind: 'number', placeholder: '0.9' },
-    { key: 'offload_teacher_model', label: 'tf.offloadTeacher', kind: 'bool', hint: 'tf.offloadTeacherHint' },
+    {
+      key: 'offload_teacher_model', label: 'tf.offloadTeacher', kind: 'bool', hint: 'tf.offloadTeacherHint',
+      visibleWhen: (params) => params.teacher_backend === 'model',
+    },
   ],
 };
 
 export const ALL_PARAMS = [...TRAIN_PARAMS.flatMap((g) => g.fields), ...LORA_PARAMS, ...Object.values(RL_PARAMS).flat(), ...ONLINE_RL_PARAMS];
 
+export function paramDefault(key: string, tuner: Tuner): string | number | undefined {
+  const value = ALL_PARAMS.find((f) => f.key === key)?.defaultValue;
+  return typeof value === 'function' ? value(tuner) : value;
+}
+
+/** Fill only the defaults needed to make the selected GKD backend valid; extra args remain authoritative. */
+export function withRlDefaults(params: ParamValues, rlType: string, extra: ParamValues = {}): ParamValues {
+  if (rlType !== 'gkd') return params;
+  const merged = { ...params, ...extra };
+  const out = { ...params };
+  const backend = typeof merged.teacher_backend === 'string' && merged.teacher_backend
+    ? merged.teacher_backend
+    : 'sampler';
+  if (typeof merged.teacher_backend !== 'string' || !merged.teacher_backend) out.teacher_backend = backend;
+  if (backend === 'sampler' && (merged.gkd_logits_topk === undefined || merged.gkd_logits_topk === '')) {
+    out.gkd_logits_topk = 8;
+  }
+  return out;
+}
+
+/** GRPO can learn from reward channels or a teacher signal; the CLI accepts either. */
+export function hasGrpoLearningSignal(params: ParamValues, extra: ParamValues = {}): boolean {
+  const merged = { ...params, ...extra };
+  return ['orm', 'prm', 'teacher_model'].some((key) => {
+    const value = merged[key];
+    return typeof value === 'string' && Boolean(value.trim());
+  });
+}
+
 /* Full set of ParamFields active in the current shape (same source as the page's param-section render conditions): task_type=rl adds the algorithm section, online families add the reward-channel section, tuner=lora adds the LoRA section. AI-proposal validation and final command-assembly filtering both rely on it — "active" and "visible/editable on the page" are the same concept and must not be judged in two places. */
-export function paramFieldsFor(taskType: TaskType, rlType: string, tuner: Tuner): ParamField[] {
+export function paramFieldsFor(
+  taskType: TaskType,
+  rlType: string,
+  tuner: Tuner,
+  params: ParamValues = {},
+): ParamField[] {
   const online = taskType === 'rl' && ONLINE_RL_TYPES.includes(rlType);
   return [
     ...TRAIN_PARAMS.flatMap((g) => g.fields),
     ...(tuner === 'lora' ? LORA_PARAMS : []),
     ...(taskType === 'rl' ? (RL_PARAMS[rlType] ?? []) : []),
     ...(online ? ONLINE_RL_PARAMS : []),
-  ];
+  ].filter((field) => !field.visibleWhen || field.visibleWhen(params));
 }
 
 /* Keys of all conditionally active fields (RL algorithms ∪ online families ∪ LoRA): params KV persists across shape switches (values are not cleared when fields disappear), so at command assembly keys in this set that are not in the active set are dropped — otherwise stale flags reach the command line and get rejected by the CLI or silently lose their meaning. */

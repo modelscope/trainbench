@@ -3110,8 +3110,6 @@
             "real",
             "gpg",
             "gkd",
-            "opsd",
-            "mopd",
             "kl_cov",
             "clip_cov",
             "geo_mean",

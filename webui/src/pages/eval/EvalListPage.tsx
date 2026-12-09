@@ -6,7 +6,8 @@ import { MODULES } from '@/theme/modules';
 import { PageAssistant } from '@/components/PageAssistant';
 import { useSettings } from '@/settings/SettingsContext';
 import { mapTaskStatus, type TaskItem } from '@/mock/types';
-import { listEvals, renameEval, stopEval, type EvalTaskInfo } from '@/api/eval';
+import { evalUnderTestLabel, listEvals, renameEval, stopEval, splitEvalName, type EvalTaskInfo } from '@/api/eval';
+import { useTrCtx, useTrMap } from '@/hooks/useTrCtx';
 import { useT, type MessageKey } from '@/i18n';
 
 /** Backend evaluation status -> list page task status; starting also counts as running (launch chain in progress); t is passed by the caller */
@@ -16,10 +17,17 @@ function toTaskItem(task: EvalTaskInfo, t: (key: MessageKey, vars?: Record<strin
     id: task.id,
     type: 'eval',
     label: task.name ?? `${task.modelId} · ${task.items.map((it) => (it.limit ? `${it.dataset}(${it.limit})` : it.dataset)).join(' + ')}`,
+    /* Segment-level exemption: auto-named (nameBy!=='user') session short-name segments join display
+     * translation; manual renames and the 'model · dataset summary' technical concatenation stay verbatim */
+    nameTr: task.name ? task.nameBy !== 'user' : false,
+    name: task.name,
+    /* Model-under-test display value: research evals (local direct eval) show 'base · checkpoint', manual evals
+     * show the deployment instance name (modelId=served-name) -- the internal research:* routing key never
+     * reaches the user */
+    model: evalUnderTestLabel(task),
     status,
     createdAt: task.startedAt,
     runner: 'local',
-    model: task.modelId,
   };
 }
 
@@ -30,6 +38,18 @@ export function EvalListPage() {
   /* Page AI assistant: task management tools (list/stop/delete/rename), opened from the header Bot button */
   const [assistantOpen, setAssistantOpen] = useState(false);
   const { settings } = useSettings();
+  /* Segment-level send (same as the research session short-name convention): only the short name goes to the
+   * translation service; the Auto Research prefix (a neutral proper noun) and dataset technical names never
+   * enter the translation channel, and exempt entries stay verbatim */
+  const trCtx = useTrCtx();
+  const nameTr = useTrMap(
+    tasks.flatMap((x) => (x.nameTr !== false ? splitEvalName(x.label)?.[0] ?? [] : [])),
+    trCtx,
+  );
+  const viewTasks = tasks.map((x) => {
+    const seg = x.nameTr !== false ? splitEvalName(x.label) : null;
+    return seg ? { ...x, labelTr: `Auto Research · ${nameTr.get(seg[0]) ?? seg[0]} · ${seg[1]}` } : x;
+  });
 
   const refresh = useCallback(async () => {
     try {
@@ -49,10 +69,9 @@ export function EvalListPage() {
     <>
       <TaskListPage
         module={MODULES.eval}
-        tasks={tasks}
+        tasks={viewTasks}
         onAssistant={() => setAssistantOpen(true)}
         options={{
-          createText: t('ev.newEval'),
           sourceLabel: t('ev.modelUnderTest'),
           showProgress: true,
           onRefresh: refresh,

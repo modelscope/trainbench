@@ -1,6 +1,6 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
-import type { ReactNode } from 'react';
+import { createContext, useContext, useId, type ReactNode } from 'react';
 import { CircleHelp } from 'lucide-react';
 import { cn } from 'cn';
 import { Input } from '@/components/ui/input';
@@ -9,13 +9,32 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 /** Form control layer. Replaces antd Form / Form.Item / InputNumber / Radio.Group / Checkbox.Group. No form library (react-hook-form + zod): this project has no validation at all - Form.Item is only used as a label + control layout shell with per-page useState. So this only unifies the label + description + control layout and wraps the verbose Radix controls into one-line usable forms. */
+
+const FieldLabelContext = createContext<string | undefined>(undefined);
+
+export function DefaultInput({ value, suggestedValue, onAcceptDefault, onKeyDown, ...props }:
+  React.ComponentProps<typeof Input> & { suggestedValue?: string | number; onAcceptDefault?: () => void }) {
+  const labelId = useContext(FieldLabelContext);
+  const empty = value === '' || value === undefined || value === null;
+  const suggested = suggestedValue !== undefined && empty;
+  return (
+    <Input {...props} aria-labelledby={labelId} value={value ?? ''}
+      placeholder={suggestedValue !== undefined ? String(suggestedValue) : props.placeholder}
+      onKeyDown={(e) => {
+        onKeyDown?.(e);
+        if (!e.defaultPrevented && e.key === 'Tab' && !e.shiftKey && suggested) onAcceptDefault?.();
+      }} />
+  );
+}
 
 /** One field: label on top, control below, description on the question mark after the label */
 export function Field({
@@ -30,11 +49,12 @@ export function Field({
   children: ReactNode;
   className?: string;
 }) {
+  const labelId = useId();
   return (
     /* Not a <label> wrapper: Chromium forwards hover to the first implicitly associated control, so hovering anywhere in a field containing a segmented control highlighted its first item, and clicking the label text would activate (and mis-set) the first control. Implicit association is dropped in favor of a plain container. */
     <div className={cn('block min-w-0', className)}>
       <span className="mb-1.5 flex items-center gap-1.5">
-        <span className="text-foreground text-[13px] font-medium">{label}</span>
+        <span id={labelId} className="text-foreground text-sm font-medium">{label}</span>
         {hint && (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -46,7 +66,7 @@ export function Field({
           </Tooltip>
         )}
       </span>
-      {children}
+      <FieldLabelContext.Provider value={labelId}>{children}</FieldLabelContext.Provider>
     </div>
   );
 }
@@ -58,7 +78,7 @@ export function FieldRow({ children }: { children: ReactNode }) {
 
 /** Vertical spacing between fields; all fields in a section share the same rhythm */
 export function FieldStack({ children }: { children: ReactNode }) {
-  return <div className="flex flex-col gap-3.5">{children}</div>;
+  return <div className="flex flex-col gap-4">{children}</div>;
 }
 
 /** Number input. Replaces antd InputNumber. Uses native type=number (arrows, wheel, arrow keys and step alignment come for free). Controlled only (value + onChange); defaultValue is unsupported because a '' fallback makes React treat it as controlled and ignore defaultValue silently. Clearing the input yields undefined rather than 0 - 'unset' and '0' are different for CLI args. Negative input is rejected by default (no current caller has a legal negative value); use allowNegative to permit it. */
@@ -67,15 +87,19 @@ export function NumberInput({
   onChange,
   className,
   allowNegative = false,
+  suggestedValue,
   ...rest
 }: Omit<React.ComponentProps<typeof Input>, 'value' | 'onChange' | 'type' | 'defaultValue'> & {
   value?: number;
   onChange?: (v: number | undefined) => void;
   allowNegative?: boolean;
+  suggestedValue?: number;
 }) {
   return (
-    <Input
+    <DefaultInput
       type="number"
+      suggestedValue={suggestedValue}
+      onAcceptDefault={() => { if (suggestedValue !== undefined) onChange?.(suggestedValue); }}
       /* tabular: with non-fixed-width digits the content would jitter horizontally on every digit change */
       className={cn('tabular', className)}
       value={value ?? ''}
@@ -103,29 +127,46 @@ export interface Option {
 export function SelectInput({
   value,
   onChange,
-  options,
+  options = [],
+  groups,
   placeholder,
   className,
   disabled,
 }: {
   value?: string;
   onChange?: (v: string) => void;
-  options: Option[];
+  options?: Option[];
+  /* Grouped variant (e.g. local cache vs connected endpoints): rendered instead of `options` when present, with a small heading per group */
+  groups?: { label: ReactNode; options: Option[] }[];
   placeholder?: string;
   className?: string;
   disabled?: boolean;
 }) {
+  const labelId = useContext(FieldLabelContext);
   return (
     <Select value={value} onValueChange={onChange} disabled={disabled}>
-      <SelectTrigger className={cn('w-full', className)}>
+      <SelectTrigger aria-labelledby={labelId} className={cn('w-full', className)}>
         <SelectValue placeholder={placeholder} />
       </SelectTrigger>
       <SelectContent>
-        {options.map((o) => (
-          <SelectItem key={o.value} value={o.value}>
-            {o.label}
-          </SelectItem>
-        ))}
+        {groups
+          ? groups.filter((g) => g.options.length > 0).map((g, i) => (
+              <SelectGroup key={i}>
+                {g.label ? (
+                  <SelectLabel className="text-muted-foreground text-[11px] font-normal">{g.label}</SelectLabel>
+                ) : null}
+                {g.options.map((o) => (
+                  <SelectItem key={o.value} value={o.value}>
+                    {o.label}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            ))
+          : options.map((o) => (
+              <SelectItem key={o.value} value={o.value}>
+                {o.label}
+              </SelectItem>
+            ))}
       </SelectContent>
     </Select>
   );
@@ -160,11 +201,14 @@ export function SegmentedControl({
         if (v) onChange?.(v);
       }}
     >
+      {/* flex-auto (basis=content width) rather than flex-1 (basis=0): the filled-to-equal-width look is
+          unchanged, but when the combined content width exceeds the container the items wrap (the container
+          is already flex-wrap) instead of splitting into narrow cells that poke the glyphs past the edge */}
       {options.map((o) => (
         <ToggleGroupItem
           key={o.value}
           value={o.value}
-          className={cn('text-[13px]', block && 'flex-1')}
+          className={cn('text-[13px]', block && 'flex-auto')}
         >
           {o.label}
         </ToggleGroupItem>

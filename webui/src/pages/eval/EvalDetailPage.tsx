@@ -9,7 +9,8 @@ import { MODULES } from '@/theme/modules';
 import { PageAssistant } from '@/components/PageAssistant';
 import { useSettings } from '@/settings/SettingsContext';
 import { mapTaskStatus, type TaskItem } from '@/mock/types';
-import { getEvalLog, listEvals, renameEval, stopEval, type EvalReportRow, type EvalTaskInfo } from '@/api/eval';
+import { evalUnderTestLabel, getEvalLog, listEvals, renameEval, stopEval, splitEvalName, type EvalReportRow, type EvalTaskInfo } from '@/api/eval';
+import { useTrCtx, useTrMap } from '@/hooks/useTrCtx';
 import { useT, type MessageKey } from '@/i18n';
 
 /** Backend evaluation status -> detail page task status */
@@ -19,10 +20,13 @@ function toTaskItem(task: EvalTaskInfo, t: (key: MessageKey, vars?: Record<strin
     id: task.id,
     type: 'eval',
     label: task.name ?? `${task.modelId} · ${t('ev.itemCount', { n: task.items.length })}`,
+    /* Segment-level exemption (same as the list page): auto-named session short-name segments join translation */
+    nameTr: task.name ? task.nameBy !== 'user' : false,
+    name: task.name,
     status,
     createdAt: task.startedAt,
     runner: 'local',
-    model: task.modelId,
+    model: evalUnderTestLabel(task),
     /* Creation commands: match the arguments actually spawned by the task runner. One per dataset (a separate swift eval call per dataset implements the per-dataset limit), each copyable on its own; plugins and extra arguments apply to every dataset */
     createCommand: task.items
       .map(
@@ -47,6 +51,7 @@ export function EvalDetailPage({ tab }: { tab: 'result' | 'log' }) {
   const [assistantOpen, setAssistantOpen] = useState(false);
   const { settings } = useSettings();
   const [infos, setInfos] = useState<EvalTaskInfo[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [log, setLog] = useState<string[]>([]);
 
   const refresh = useCallback(async () => {
@@ -55,6 +60,7 @@ export function EvalDetailPage({ tab }: { tab: 'result' | 'log' }) {
     } catch {
       /* keep last frame */
     }
+    setLoaded(true);
   }, []);
 
   useEffect(() => {
@@ -84,6 +90,12 @@ export function EvalDetailPage({ tab }: { tab: 'result' | 'log' }) {
 
   const info = infos.find((x) => x.id === id);
   const task = info ? toTaskItem(info, t) : undefined;
+  /* Segment-level send (same as the list page): the prefix and dataset technical names never enter the channel */
+  const trCtx = useTrCtx();
+  const seg = task && task.nameTr !== false ? splitEvalName(task.label) : null;
+  const nameTr = useTrMap(seg ? [seg[0]] : [], trCtx);
+  const viewTask =
+    task && seg ? { ...task, labelTr: `Auto Research · ${nameTr.get(seg[0]) ?? seg[0]} · ${seg[1]}` } : task;
   const finished = info?.status === 'done' || info?.status === 'stopped' || info?.status === 'failed';
 
   /* Single-dataset report: targeted rendering of EvalScope Native rows: the header shows the model name and overall score, the body lists metrics one per line (name / sample count / score). Long text descriptions and nested categories in a row are not part of the score itself and are not rendered */
@@ -117,7 +129,7 @@ export function EvalDetailPage({ tab }: { tab: 'result' | 'log' }) {
             label={t('exp.status')}
             value={info.status === 'done' ? t('task.done') : info.status === 'failed' ? t('task.failed') : info.status === 'stopped' ? t('task.stopped') : t('ev.stProgress', { cur: info.current + 1, total: info.items.length })}
           />
-          <StatCell label={t('ev.modelUnderTest')} value={info.modelId} />
+          <StatCell label={t('ev.modelUnderTest')} value={evalUnderTestLabel(info)} />
           <StatCell label={t('ev.datasetCount')} value={String(info.items.length)} />
         </div>
       )}
@@ -144,7 +156,8 @@ export function EvalDetailPage({ tab }: { tab: 'result' | 'log' }) {
     <>
       <TaskDetailShell
         module={MODULES.eval}
-        tasks={task ? [task] : []}
+        tasks={viewTask ? [viewTask] : []}
+        loading={!loaded}
         onAssistant={() => setAssistantOpen(true)}
         tabs={tabs}
         activeTab={tab}

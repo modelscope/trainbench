@@ -1,40 +1,42 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Zap } from 'lucide-react';
 import { toast } from 'sonner';
-import { ConfigFormShell } from '@/components/ConfigFormShell';
+import { ConfigFormShell, type ConfigSection } from '@/components/ConfigFormShell';
+import { AdvancedSection } from '@/components/AdvancedSection';
+import { ModelPicker, sourceModelGroups } from '@/components/ModelPicker';
 import { EMPTY_GPU_SELECTION, GpuPicker, type GpuSelection } from '@/components/GpuPicker';
 import { SearchSelect, TagInput, type SearchOption } from '@/components/SearchSelect';
 import type { ConfigField } from '@/components/PageAssistant';
-import { Field, FieldStack, NumberInput, SegmentedControl, SelectInput } from '@/components/FormField';
+import { DefaultInput, Field, FieldStack, NumberInput, SegmentedControl, SelectInput } from '@/components/FormField';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Button } from '@/components/ui/button';
 import { MODULES } from '@/theme/modules';
-import { listCatalog, modelOption, datasetOption, listCkptCatalog, ckptOption, remoteLoraOption, useCkptModelField, type CatalogEntry } from '@/api/catalog';
+import { listCatalog, modelOption, datasetOption, listCkptCatalog, ckptOption, remoteLoraOption, useCkptModelField, type CatalogEntry, type CkptEntry } from '@/api/catalog';
 import { useRemoteLoras, useRemoteModels } from '@/hooks/useRemoteListing';
 import { listPlugins } from '@/api/plugins';
-import { listTrains, startTrain, type TrainTaskInfo, fetchDatasetPreview, fetchModelStructure, listOrmRules, type DatasetPreviewRow, type ModelStructure } from '@/api/train';
+import { listTrains, startTrain, shellWord, type TrainTaskInfo, fetchDatasetPreview, fetchModelStructure, listOrmRules, type DatasetPreviewRow, type ModelStructure } from '@/api/train';
 import { listGpus, type GpuInfo } from '@/api/deploy';
 import { DatasetPreviewDialog, StructurePanel } from './TrainPreflight';
 import { parseRlPlacement, RlGpuPlanner, type RlPlacement, type RlPlacementInfo, type RlTeacherOpts } from './RlGpuPlanner';
 import { ParallelPlanner } from './ParallelPlanner';
 import { defaultPlan, deriveGroups, planFlags, type ParallelPlan } from './parallelSpec';
 import { estimateMemorySharded } from './memoryEstimate';
-import { pushRecent } from '@/store/recent';
 import { prefillIntro, usePrefill } from '@/store/prefill';
 import {
   ALL_PARAMS, COMMON_TARGET_MODULES, EXPO_SERVER_URL, LORA_PARAMS, ONLINE_RL_PARAMS, ONLINE_RL_TYPES,
-  RL_PARAM_UNION, RL_PARAMS, RL_TYPE_OPTIONS, SCOPED_PARAM_KEYS, TASK_TYPE_DESC, TRAIN_PARAMS, paramFieldsFor,
+  RL_PARAM_UNION, RL_PARAMS, RL_TYPE_OPTIONS, SCOPED_PARAM_KEYS, TASK_TYPE_DESC, TRAIN_PARAMS, datasetFits, hasGrpoLearningSignal,
+  paramDefault, paramFieldsFor, withRlDefaults,
   type ParamField, type TaskType, type Tuner,
 } from '@/config/trainForm';
 import { useT } from '@/i18n';
 import { useSettings } from '@/settings/SettingsContext';
 
 /* Watched-metric candidates: keys mirror the swift training-side metrics.jsonl record (twinkle.metric calculate() output merged in by the recipe). Presets cover generic loss/lr keys, preference rewards/logps, online-RL train/reward and GRPO/PPO diagnostics, plus accuracy for sft/pt; add new numeric keys here or type them in. */
-const MODEL_PLACEHOLDER = 'Qwen/Qwen3.8-27B';
+const CORE_PARAM_KEYS = ['learning_rate', 'num_train_epochs', 'per_device_train_batch_size', 'gradient_accumulation_steps', 'max_length'];
 /** Shared empty object as the parallel-spec default, so each render doesn't break the structure panel's memo. */
 const NO_PARALLEL = {};
 
@@ -51,12 +53,10 @@ const WATCH_METRICS: Record<string, string[]> = {
   ppo: ['loss', 'grad_norm', 'lr', 'value_loss', 'value_grad_norm', 'train/total_reward', 'train/explained_variance', 'train/entropy', 'train/clip_ratio', 'train/clip_ratio_low', 'train/clip_ratio_high', 'train/approx_kl'],
   rft: ['loss', 'grad_norm', 'lr', 'train/total_reward'],
   gkd: ['loss', 'grad_norm', 'lr'],
-  opsd: ['loss', 'grad_norm', 'lr'],
-  mopd: ['loss', 'grad_norm', 'lr'],
 };
 
 /* Whitelist of group-planning-related keys in the extra-args ('will execute') box. Form exposure varies by algorithm (beta/ref_model only for preference, calculate_KL is pure long-tail), but values written via --flag really change the *_group_requests criteria, so group display and the segment string must share this source; otherwise the modal misses a segment and card allocation mismatches the actual run. Nothing else is merged: group planning consumes only these keys, the rest of the extra args are unrelated to grouping. */
-const PLANNER_EXTRA_KEYS = ['ref_model', 'beta', 'calculate_KL', 'teacher_model', 'auxiliary_placement', 'orm', 'prm'];
+const PLANNER_EXTRA_KEYS = ['ref_model', 'beta', 'calculate_KL', 'teacher_model', 'orm', 'prm'];
 
 /** Parse whitelisted KV pairs from extra args (--key value; omitted value = boolean flag). */
 function parseExtraKv(extraArgs: string): Record<string, string> {
@@ -95,12 +95,17 @@ export function TrainNewPage() {
   const [valDatasets, setValDatasets] = useState<string[]>([]);
   const [tuner, setTuner] = useState<Tuner>('lora');
   const [plugins, setPlugins] = useState<string[]>([]);
-  const [params, setParams] = useState<Record<string, string | number | boolean>>({});
+  const [params, setParams] = useState<Record<string, string | number | boolean>>(() => ({ max_length: paramDefault('max_length', 'lora')! }));
   const [extraArgs, setExtraArgs] = useState('');
   /* Watched metrics: candidates preset per task type/algorithm (the convergence signals each algorithm's console header emits), all selected by default; switching type/algorithm resets to the new set, since the old algorithm's metrics (e.g. DPO rewards/margins) are noise for the new one. Free input allowed: any key=value appearing in a log line can be charted (the backend parser is generic). */
   const [watchMetrics, setWatchMetrics] = useState<string[]>(WATCH_METRICS.sft);
+  const restoredWatchMetrics = useRef<{ key: string; values: string[] } | null>(null);
   useEffect(() => {
-    setWatchMetrics(WATCH_METRICS[taskType === 'rl' ? rlType : taskType] ?? WATCH_METRICS.sft);
+    const key = taskType === 'rl' ? rlType : taskType;
+    const restored = restoredWatchMetrics.current;
+    restoredWatchMetrics.current = null;
+    // 模板恢复优先于算法的默认指标；用户切换算法后仍恢复该算法默认值。
+    setWatchMetrics(restored?.key === key ? restored.values : WATCH_METRICS[key] ?? WATCH_METRICS.sft);
   }, [taskType, rlType]);
   const [gpuSel, setGpuSel] = useState<GpuSelection>(EMPTY_GPU_SELECTION);
   /* Online RL dual-group GPU assignment (actor/sampler); groups is the raw comma-separated string, parsed in the derived function */
@@ -115,32 +120,43 @@ export function TrainNewPage() {
   /* Expo: the models the remote twinkle-server can train sit on top of the dropdown, so a visitor
      picks one without typing. Needs the visitor's token (sent in a header, never stored server-side). */
   const sessionToken = token && token !== '***' ? token : '';
-  const remoteModels = useRemoteModels(launch === 'expo' && !!sessionToken, {
-    token: sessionToken,
-    base: settings.serverBaseUrl,
+  const remoteListingEnabled = (launch === 'expo' || params.mode === 'remote') && (launch !== 'expo' || !!sessionToken);
+  const remoteListingToken = typeof params.server_api_key === 'string' ? params.server_api_key : sessionToken;
+  const remoteListingBase = typeof params.server_base_url === 'string' ? params.server_base_url : settings.serverBaseUrl;
+  const remoteModels = useRemoteModels(remoteListingEnabled, {
+    token: remoteListingToken,
+    base: remoteListingBase,
   });
   const modelOptions = useMemo<SearchOption[]>(() => {
     if (!remoteModels.length) return baseModelOptions;
     /* Remote models first; the same id further down the catalog list is dropped */
     const remote = new Set(remoteModels);
     return [
-      ...remoteModels.map((id) => ({ value: id, hint: t('tn.remoteModel') })),
+      ...remoteModels.map((id) => ({ value: id, group: 'hub' as const, badge: 'Base', hint: t('tn.remoteModel') })),
       ...baseModelOptions.filter((o) => !remote.has(o.value)),
     ];
   }, [baseModelOptions, remoteModels, t]);
   /* Local training checkpoints: a picked one lands on model/adapters through this hook. */
   const ckptField = useCkptModelField(setModel, (path) => setParam('adapters', path));
+  /* Local LoRA checkpoints, offered as --adapters candidates: "pick an adapter" is how a user says "continue training this LoRA" without knowing the flag */
+  const [loraCkpts, setLoraCkpts] = useState<CkptEntry[]>([]);
+
     /* The user's remote LoRA checkpoints for the continue-from field in remote mode (one twinkle:// uri per ckpt, the hub id once pushed).
      Needs a credential - the machine-side key in normal mode, the session token in expo. */
-  const { loras: remoteLoras } = useRemoteLoras(params.mode === 'remote' && (launch !== 'expo' || !!sessionToken), {
-    token: sessionToken,
-    base: settings.serverBaseUrl,
+  const { loras: remoteLoras } = useRemoteLoras(remoteListingEnabled, {
+    token: remoteListingToken,
+    base: remoteListingBase,
   });
   const remoteLoraOptions = useMemo<SearchOption[]>(
     () => remoteLoras.flatMap((l) => l.checkpoints.map((c) => remoteLoraOption(l, c))),
     [remoteLoras],
   );
-  const [datasetOptions, setDatasetOptions] = useState<SearchOption[]>([]);
+  const [datasetCatalog, setDatasetCatalog] = useState<CatalogEntry[]>([]);
+  /* Candidates follow the current shape: a preference family cannot train a plain SFT dataset, so switching algorithm narrows the dropdown (free input still accepts anything) */
+  const datasetOptions = useMemo<SearchOption[]>(
+    () => datasetCatalog.filter((d) => datasetFits(d.tags, taskType, rlType)).map(datasetOption),
+    [datasetCatalog, taskType, rlType],
+  );
   const [pluginOptions, setPluginOptions] = useState<SearchOption[]>([]);
   /* Visual preflight state: model structure and dataset samples are both manually triggered (first use needs hub network/download); gpuList gives the memory estimate its baseline (local GPU memory). Old results are discarded on model/dataset switch. */
   const [structure, setStructure] = useState<ModelStructure | null>(null);
@@ -227,7 +243,7 @@ export function TrainNewPage() {
     void Promise.all([
       listCatalog()
         .then((c) => {
-          setDatasetOptions(c.datasets.map(datasetOption));
+          setDatasetCatalog(c.datasets);
           return c.models;
         })
         .catch(() => [] as CatalogEntry[]),
@@ -235,6 +251,7 @@ export function TrainNewPage() {
     ]).then(([models, ckpts]) => {
       setBaseModelOptions([...ckpts.map(ckptOption), ...models.map(modelOption)]);
       ckptField.setCheckpoints(ckpts);
+      setLoraCkpts(ckpts.filter((c) => c.kind === 'lora'));
     });
     listPlugins()
       .then((ps) =>
@@ -270,6 +287,11 @@ export function TrainNewPage() {
         setValDatasets(src.valDatasets ?? []);
         setTuner(src.tuner);
         setPlugins([...src.plugins]);
+        if (src.watchMetrics !== undefined) {
+          const values = [...src.watchMetrics];
+          restoredWatchMetrics.current = { key: src.taskType === 'rl' ? String(src.params.rl_type ?? rlType) : src.taskType, values };
+          setWatchMetrics(values);
+        }
         const known: Record<string, string | number | boolean> = {};
         for (const f of ALL_PARAMS) {
           if (src.params[f.key] !== undefined && src.params[f.key] !== '') known[f.key] = src.params[f.key];
@@ -282,7 +304,7 @@ export function TrainNewPage() {
           if (typeof v === 'string' && v) known[k] = v;
           else if (v === true) known[k] = true;
         }
-        setParams(known);
+        setParams({ max_length: paramDefault('max_length', src.tuner)!, ...known });
         setExtraArgs(src.extraArgs ?? '');
         setGpuSel(
           src.gpus?.length
@@ -315,7 +337,7 @@ export function TrainNewPage() {
       }
       /* remote=true (the AI asked the user first on a GPU-less machine): the run location switches to the ModelScope training service; the server address/token effects below fill the rest like a manual switch */
       if (f.remote === true) kv.mode = 'remote';
-      setParams(kv);
+      setParams({ max_length: paramDefault('max_length', tuner)!, ...kv });
     } else if (f.remote === true) {
       setParams((prev) => ({ ...prev, mode: 'remote' }));
     }
@@ -337,7 +359,7 @@ export function TrainNewPage() {
       return next;
     });
 
-  /* Switching algorithm = switching parameter panel: the old algorithm's proprietary flags (e.g. mopd teacher_model) must not follow into the new command. opsd is self-distillation and dpo has no num_generations; leftover flags are either rejected by the CLI or semantically wrong. gkd/mopd share the teacher section and the preference family shares beta; those keys exist in both panels and are naturally kept when switching. */
+  /* Switching algorithm = switching parameter panel: the old algorithm's proprietary flags must not follow into the new command. dpo has no num_generations; leftover flags are either rejected by the CLI or semantically wrong. Shared keys exist in both panels and are naturally kept when switching. */
   const changeRlType = (next: string) => {
     setRlType(next);
     const nextKeys = new Set((RL_PARAMS[next] ?? []).map((f) => f.key));
@@ -354,7 +376,7 @@ export function TrainNewPage() {
     });
   };
 
-  /* Run-mode switch: local is the CLI default, so selecting 'local' drops --mode (back to the unselected default display); leaving remote also clears both server fields, leaving ray clears ray_exp_name. Each only makes sense in its own mode; leftover values become dead flags silently ignored on the command line. */
+  /* Run-mode switch: local is the CLI default, so selecting 'local' drops --mode (back to the unselected default display); leaving remote also clears both server fields (they have a fallback chain — settings/hub default — that refills on switch-back, so wiping the task-level copy costs nothing). Ray-side values (ray_exp_name, cluster address) are deliberately KEPT: they are pure user input with no fallback source, the preview (L570) / server-side build (L2167) / submit (L682) layers all already filter them by mode, so keeping them matches the GPU-selection behavior — hidden ≠ revoked. */
   const changeMode = (next: string) => {
     setParam('mode', next === 'local' ? undefined : next);
     if (next !== 'remote') {
@@ -371,11 +393,6 @@ export function TrainNewPage() {
         return cleaned;
       });
     }
-    if (next !== 'ray') {
-      setParam('ray_exp_name', undefined);
-      /* Cluster address and ray_exp_name both belong to ray mode: cleared together on switch (values from the GPU section inputs) */
-      setGpuSel((prev) => (prev.rayAddress ? { ...prev, rayAddress: '' } : prev));
-    }
   };
 
   /* Remote server address prefill: demo mode locks training to remote (mode pinned to remote + default address prefilled); logged-in normal mode also prefills (editable, mode not pinned). Source: settings.serverBaseUrl, which at boot already carries the deployment default (TRAINBENCH_SERVER_BASE_URL) when the user set none; the public hub gateway is the last resort (ms). Waits for the settings to load: this page's effects run before the provider's load effect, so the setting is still empty on the first pass. The token never enters form state; it is injected from the login session on submit so it can't appear in the command preview or anywhere echoable. Depends on launch/token (refills if login state changes mid-way). */
@@ -390,10 +407,15 @@ export function TrainNewPage() {
       }));
       return;
     }
-    if (token) {
+    if (token && params.mode === 'remote') {
       setParams((prev) => (prev.server_base_url ? prev : { ...prev, server_base_url: fallback }));
     }
-  }, [launch, token, settings.serverBaseUrl, settingsLoaded]);
+    /* params.mode in deps: changeMode drops server_base_url when leaving remote (dead-flag cleanup), so
+       switching back to remote must re-offer the prefilled address - without this dependency the effect
+       never re-runs on mode switches and the field comes back empty (user-reported: settings address
+       visible on first entry, gone after local→remote round trip). Empty-only refill: a user-cleared or
+       hand-typed value is never overwritten. */
+  }, [launch, token, params.mode, settings.serverBaseUrl, settingsLoaded]);
 
   /* Run location drives GPU allocation: local (default) = pick local GPUs / declare card count; ray = declare count only (actual placement by the ray scheduler; local CUDA_VISIBLE_DEVICES doesn't apply); remote (Twinkle Server) = training runs on the remote server, no local GPUs to assign, whole group hidden. */
   const isRemoteMode = params.mode === 'remote';
@@ -425,11 +447,16 @@ export function TrainNewPage() {
     if (hit) setModel(hit.baseModel);
   };
   const isRayMode = params.mode === 'ray';
-  /* Converge the GPU tier when run mode changes: ray forces cluster, local forces local, and the other tier's leftover selection (card ids/count) is cleared, otherwise invisible stale values leak into the command preview and submission. Depends only on run mode: under local both tiers are freely switchable, and watching gpuSel.mode would immediately snap the user's manual switch to 'declare count' back (making it unclickable). */
+  /* Converge the GPU tier when run mode changes: ray forces cluster, local forces local. The other tier's selection
+     (card ids / declared count / ray address) is deliberately KEPT, not cleared: it stays hidden while inactive, the
+     command preview and the submit payload already filter by run mode, and keeping it matches the remote behavior
+     (remote returns early) — hidden ≠ revoked, the user's explicit picks survive a mode round-trip instead of being
+     silently wiped. Depends only on run mode: under local both tiers are freely switchable, and watching gpuSel.mode
+     would immediately snap the user's manual switch to 'declare count' back (making it unclickable). */
   useEffect(() => {
     if (isRemoteMode) return;
     const wanted = isRayMode ? 'cluster' : 'local';
-    if (gpuSel.mode !== wanted) setGpuSel({ ...EMPTY_GPU_SELECTION, mode: wanted });
+    if (gpuSel.mode !== wanted) setGpuSel((s) => ({ ...s, mode: wanted }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isRemoteMode, isRayMode]);
   /* Total GPU pool: always 0 for remote (remote execution uses no local cards); local tier takes the checked count, declare tier takes the declared number */
@@ -438,23 +465,20 @@ export function TrainNewPage() {
     : gpuSel.mode === 'local'
       ? gpuSel.cards.length
       : (gpuSel.count ?? 0);
-  /* Online RL (the 6 algorithms whose rollout uses a separate sampler) needs actor/sampler dual-group placement; the offline family and sft/pt stay single-group: process count = whole pool */
+  /* Online RL (the 4 algorithms whose rollout uses a separate sampler) needs actor/sampler dual-group placement; the offline family and sft/pt stay single-group: process count = whole pool */
   const isOnlineRl = taskType === 'rl' && ONLINE_RL_TYPES.includes(rlType);
-  /* The distill family (gkd/opsd/mopd) and grpo's RLSD/SDAR teacher group go through teacher_parallel_spec. teacher_model enters via the form (gkd/mopd fields) or the extra-args whitelist; teacher detection shares its source with deriveGroups (selfDistill derivation + mopd spread per auxiliary_placement) */
-  const plannerExtra = parseExtraKv(extraArgs);
+  /* GKD model teachers use a training mesh; sampler teachers use an independent tp/dp inference mesh. */
+  const plannerExtra = useMemo(() => parseExtraKv(extraArgs), [extraArgs]);
   const teacherList = (() => {
     const v = params.teacher_model ?? plannerExtra.teacher_model;
     return typeof v === 'string' && v.trim() ? v.trim().split(/\s+/).filter(Boolean) : [];
   })();
-  const selfDistill = teacherList.length === 1 && teacherList[0] === model.trim() && tuner !== 'full';
-  /* The CLI's spread/pack truth is the auxiliary_placement parameter (default pack): spread gives each of K teachers a segment (segment count = teacher count), pack gives exactly 1 group (multiple segments are rejected by the CLI; placement validation follows the clamped 1); gkd/opsd have exactly 0/1 teachers (multiple are rejected by single_teacher_id) */
-  const mopdSpread = rlType === 'mopd'
-    && String(params.auxiliary_placement ?? plannerExtra.auxiliary_placement ?? '').trim().toLowerCase() === 'spread';
-  const teacherCount = isOnlineRl && teacherList.length > 0 && !selfDistill
-    ? (rlType === 'mopd' ? (mopdSpread ? teacherList.length : 1) : 1)
-    : 0;
-  /* The teacher-segment constraint only applies to the distill family: parseRlPlacement's validation model is 'all auxiliary segments are teacher segments', satisfied only by distill. grpo's auxiliary segments mix ref+teacher (RLSD/SDAR teacher is always 1 group, count from deriveGroups); passing the same constraint would mistake ref segments for teacher segments, and at k=1 the two auxiliary segments trigger errTeacherSingle (confirmed in browser). */
-  const teacherOpts: RlTeacherOpts = isOnlineRl && teacherCount > 0 && ['gkd', 'opsd', 'mopd'].includes(rlType)
+  const teacherAdapters = params.teacher_adapters ?? plannerExtra.teacher_adapters;
+  const hasTeacherAdapters = typeof teacherAdapters === 'string' && Boolean(teacherAdapters.trim());
+  const selfDistill = teacherList.length === 1 && teacherList[0] === model.trim() && !hasTeacherAdapters;
+  const teacherCount = isOnlineRl && teacherList.length > 0 && !selfDistill ? teacherList.length : 0;
+  /* The teacher-segment constraint only applies to GKD: each distinct teacher owns one auxiliary segment. grpo's auxiliary segments mix ref+teacher (RLSD/SDAR teacher is always 1 group, count from deriveGroups); passing the same constraint would mistake ref segments for teacher segments. */
+  const teacherOpts: RlTeacherOpts = isOnlineRl && teacherCount > 0 && rlType === 'gkd'
     ? { teacherCount, teacherRequired: true }
     : {};
   const rlInfo = parseRlPlacement(rlPlacement, totalGpus, teacherOpts, t);
@@ -479,9 +503,9 @@ export function TrainNewPage() {
     ormRules: ormRules.orm,
     prmRules: ormRules.prm,
   });
-  /* Under remote the parallel layout is owned entirely by the server-side deployment config (the CLI's build_dp_mesh only serves local/ray; auxiliary specs like teacher_parallel_spec are rejected fail-loud under remote). Parallel-plan flags never enter a remote command, and plan state restores as-is when switching back to local. */
+  /* Under remote the parallel layout is owned entirely by the server-side deployment config (the CLI's build_dp_mesh only serves local/ray; auxiliary specs are rejected fail-loud under remote). Parallel-plan flags never enter a remote command, and plan state restores as-is when switching back to local. */
   const planFlagMap = isRemoteMode ? {} : planFlags(plan, groups);
-  /* Physical segment count the user must fill (RlGpuPlanner alignment check): colocate = 1 training segment, disaggregated = train + sampler; auxiliary groups expand by count (spread K teachers / N orm models, one segment each) */
+  /* Physical segment count the user must fill (RlGpuPlanner alignment check): colocate = 1 training segment, disaggregated = train + sampler; auxiliary groups expand by count (K teachers / N orm models, one segment each) */
   const expectedSegments = (rlPlacement.placement === 'colocate' ? 1 : 2)
     + groups.filter((g) => g.key !== 'model' && g.key !== 'sampler').reduce((a, g) => a + g.count, 0);
   /* Backfill the default allocation when segments and group structure mismatch on first entry or after an algorithm/placement switch: training group takes the remainder, 1 card per other segment (the usual source of per-group card counts is the segment string derived from spec on modal confirm) */
@@ -503,13 +527,15 @@ export function TrainNewPage() {
   const nproc = isOnlineRl && rlInfo.valid ? rlInfo.actorCards : totalGpus;
 
   /* Parameter keys active in the current mode (paramFieldsFor shares its source with the page render conditions): params KV persists across modes (values aren't cleared when the page hides fields), so command preview and submission both drop condition keys outside the active surface. Otherwise leftover flags reach the command line and get rejected or silently lose meaning (the AI's always-full writable set makes such leftovers likelier; this final filter is its opposite-side gate). */
-  const effectiveKeys = new Set(paramFieldsFor(taskType, rlType, tuner).map((f) => f.key));
+  const activeFields = paramFieldsFor(taskType, rlType, tuner, { ...params, ...plannerExtra });
+  const effectiveKeys = new Set(activeFields.map((f) => f.key));
+  const activeRlParams = (RL_PARAMS[rlType] ?? []).filter((f) => effectiveKeys.has(f.key));
   const dropScoped = (k: string) => SCOPED_PARAM_KEYS.has(k) && !effectiveKeys.has(k);
 
   const preview = useMemo(() => {
     /* rl algorithms are carried via --rl_type (params key = flag name); sft/pt have none */
     const effectiveParams: Record<string, string | number | boolean> =
-      taskType === 'rl' ? { ...params, rl_type: rlType } : { ...params };
+      taskType === 'rl' ? { ...withRlDefaults(params, rlType, plannerExtra), rl_type: rlType } : { ...params };
     /* Session token as server credential: shown as a placeholder (real value injected on submit). Demo mode pins remote */
     if (launch === 'expo') {
       effectiveParams.mode = 'remote';
@@ -518,46 +544,54 @@ export function TrainNewPage() {
       effectiveParams.server_api_key = t('tn.cmdToken');
     }
     const flagLines = [
-      `--model ${model || t('tn.cmdModel')}`,
-      datasets.length ? `--dataset ${datasets.join(' ')}` : `--dataset ${t('tn.cmdDatasetPh')}`,
-      ...(valDatasets.length ? [`--val_dataset ${valDatasets.join(' ')}`] : []),
+      `--model ${shellWord(model || t('tn.cmdModel'))}`,
+      datasets.length ? `--dataset ${datasets.map(shellWord).join(' ')}` : `--dataset ${shellWord(t('tn.cmdDatasetPh'))}`,
+      ...(valDatasets.length ? [`--val_dataset ${valDatasets.map(shellWord).join(' ')}`] : []),
       `--tuner ${tuner}`,
-      ...(plugins.length ? [`--external_plugins ${plugins.join(' ')}`] : []),
+      ...(plugins.length ? [`--external_plugins ${plugins.map(shellWord).join(' ')}`] : []),
       ...(nproc > 1 ? [`--nproc_per_node ${nproc}`] : []),
       /* Online RL dual-group placement: the CLI default is colocate, disaggregated must be declared explicitly */
       ...(isOnlineRl && rlInfo.valid ? [`--sampler_mode ${rlPlacement.placement}`] : []),
       /* Parallel-plan flags (written back live from the modal): backend choice and per-group spec / vllm engine shape */
-      ...Object.entries(planFlagMap).map(([k, v]) => `--${k} ${v}`),
+      ...Object.entries(planFlagMap).map(([k, v]) => `--${k} ${shellWord(String(v))}`),
       /* Run-location fields filtered by the same source as assembly (see backend buildTrainArgs): stale values from other modes don't enter the preview */
       ...Object.entries(effectiveParams).flatMap(([k, v]) => {
         /* Final filter (same as submission): stale keys from other modes don't enter the preview; the preview is the command */
         if (dropScoped(k)) return [];
         if ((k === 'server_base_url' || k === 'server_api_key') && effectiveParams.mode !== 'remote') return [];
         if (k === 'ray_exp_name' && effectiveParams.mode !== 'ray') return [];
-        return [`--${k} ${v}`];
+        if (k === 'server_api_key') return [`--${k} ${shellWord(t('tn.cmdToken'))}`];
+        const list = ALL_PARAMS.find((f) => f.key === k)?.kind === 'list' || k === 'target_modules';
+        const words = list ? String(v).split(/\s+/).filter(Boolean).map(shellWord).join(' ') : shellWord(String(v));
+        return [`--${k} ${words}`];
       }),
       ...(extraArgs.trim() ? [extraArgs.trim()] : []),
       t('tn.cmdOutputDir'),
     ];
-    return [
-      t('tn.cmdComment'),
+    const command = [
       /* Local GPU ids only matter for local runs: ray is placed by the cluster scheduler and remote runs elsewhere, so leftover local picks don't enter the command in either mode */
       ...(gpuSel.mode === 'local' && gpuSel.cards.length && !isRemoteMode && !isRayMode
-        ? [`CUDA_VISIBLE_DEVICES=${gpuSel.cards.join(',')} \\`]
+        ? [`CUDA_VISIBLE_DEVICES=${gpuSel.cards.join(',')}`]
         : []),
       /* ray mode with a cluster address: spawn injects it via RAY_ADDRESS (preview shows it as-is). Empty -> not shown; the backend also injects only when set, and the CLI default connects to the local cluster (auto) */
-      ...(isRayMode && gpuSel.rayAddress.trim() ? [`RAY_ADDRESS=${gpuSel.rayAddress.trim()} \\`] : []),
-      `USE_SWIFT_V5=1 swift ${taskType} \\`,
+      ...(isRayMode && gpuSel.rayAddress.trim() ? [`RAY_ADDRESS=${shellWord(gpuSel.rayAddress.trim())}`] : []),
+      `USE_SWIFT_V5=1 swift ${taskType}`,
       ...flagLines.map((l) => `    ${l}`),
     ].join(' \\\n');
-  }, [model, taskType, rlType, datasets, valDatasets, tuner, plugins, nproc, params, extraArgs, gpuSel, launch, token,
+    return `${t('tn.cmdComment')}\n${command}`;
+  }, [model, taskType, rlType, datasets, valDatasets, tuner, plugins, nproc, params, plannerExtra, extraArgs, gpuSel, launch, token,
     isOnlineRl, rlPlacement, planFlagMap, isRemoteMode, isRayMode, t]);
 
-  /* Submit: returns a failure reason on failure (fed back to the model by the AI assistant's submit_form so it can self-correct and retry); null = success. Page-side gates mirror CLI validation (GRPO requiring a reward channel is a hard CLI validate rule, moved to the submit gate to save a spawn). */
+  /* Submit: returns a failure reason on failure (fed back to the model by the AI assistant's submit_form so it can self-correct and retry); null = success. Page-side gates mirror CLI validation (GRPO requiring a reward or teacher signal is a hard CLI validate rule, moved to the submit gate to save a spawn). */
   const submit = async (): Promise<string | null> => {
     if (!model.trim()) {
       toast.error(t('tn.errModel'));
       return t('tn.errModel');
+    }
+    /* Remote + a local checkpoint path: the server cannot resolve machine-local paths (real-world failure: 404 on /api/v1/model/<local-path>/healthz). The picker already grays local candidates out; this gate covers values that bypass it (template prefill, AI-filled, custom input). */
+    if (isRemoteMode && model.trim().startsWith('/')) {
+      toast.error(t('tn.errRemoteLocalModel'));
+      return t('tn.errRemoteLocalModel');
     }
     if (!datasets.length) {
       toast.error(t('tn.errDataset'));
@@ -573,13 +607,8 @@ export function TrainNewPage() {
       toast.error(rlInfo.error ?? t('tn.errRlFirst'));
       return rlInfo.error ?? t('tn.errRlFirst');
     }
-    /* GRPO without a reward channel: CLI validate always rejects (ValueError: needs at least one reward channel), moved to the submit gate. Otherwise the traceback appears only after spawn and the AI side gets no reason to work with. Reward channels may also come via extra args (--orm/--prm); validation uses the merged view, same as group planning. */
-    if (
-      taskType === 'rl' &&
-      rlType === 'grpo' &&
-      !String(params.orm ?? plannerExtra.orm ?? '').trim() &&
-      !String(params.prm ?? plannerExtra.prm ?? '').trim()
-    ) {
+    /* GRPO learns from reward channels or a teacher signal; CLI validate accepts either. Extra args participate in the same merged view as group planning. */
+    if (taskType === 'rl' && rlType === 'grpo' && !hasGrpoLearningSignal(params, plannerExtra)) {
       toast.error(t('tn.errNoReward'));
       return t('tn.errNoReward');
     }
@@ -602,9 +631,10 @@ export function TrainNewPage() {
           : token && token !== '***' && params.mode === 'remote'
             ? { ...params, server_api_key: token }
             : params;
+      const defaultedParams = taskType === 'rl' ? withRlDefaults(submitParams, rlType, plannerExtra) : submitParams;
       /* Final filter (same as command preview): stale keys from other modes aren't persisted with the task */
       const filteredParams = Object.fromEntries(
-        Object.entries(submitParams).filter(([k]) => !dropScoped(k)),
+        Object.entries(defaultedParams).filter(([k]) => !dropScoped(k)),
       );
       const id = await startTrain({
         model: model.trim(),
@@ -641,13 +671,9 @@ export function TrainNewPage() {
           ? { rayAddress: gpuSel.rayAddress.trim() }
           : {}),
       });
-      pushRecent({
-        id: `train:${id}`,
-        label: t('tn.trainLabel', { name: model.trim().split('/').pop() || model.trim() }),
-        path: `/train/${id}/metrics`,
-      });
       toast.success(t('tn.started'));
-      navigate('/train');
+      /* The list moved under the history tab; /train is the form itself now */
+      navigate('/train/history');
       return null;
     } catch (e) {
       toast.error(String(e));
@@ -677,7 +703,7 @@ export function TrainNewPage() {
   });
   /* Online-family predicate and condition text: shared by sampler_mode / reward channels / vLLM memory ratio */
   const onlineRlActive = (v: Record<string, string>) => v.task_type === 'rl' && ONLINE_RL_TYPES.includes(v.rl_type ?? '');
-  const ONLINE_RL_SCOPE = 'task_type=rl and rl_type in the online family (grpo/ppo/rft/gkd/opsd/mopd)';
+  const ONLINE_RL_SCOPE = 'task_type=rl and rl_type in the online family (grpo/ppo/rft/gkd)';
   const fields: ConfigField[] = [
     { key: 'task_type', label: 'task_type (task type)', value: taskType, options: ['sft', 'pt', 'rl'], apply: (v) => setTaskType(v as TaskType) },
     /* Same path as the page's algorithm selector (changeRlType also clears leftover algorithm values) */
@@ -718,11 +744,11 @@ export function TrainNewPage() {
       scopeNote: ONLINE_RL_SCOPE,
       apply: (v: string) => setRlPlacement((prev) => ({ ...prev, placement: v as RlPlacement['placement'] })),
     },
-    /* Reward channels and vLLM memory ratio (same source as the page's reward-channel section): GRPO needs at least one reward channel (CLI fail-loud, also gated at submit). Group planning (deriveGroups) reads params.orm/prm to expand reward groups; the rule-name list comes from the ormRules registry probe, and model ids are also accepted (one group per id); candidates go into orm's label for the model. The three fields needing extra guidance explicitly override label; generation_batch_size uses paramCfg defaults (i18n label/hint already present). */
+    /* Reward channels and vLLM memory ratio (same source as the page's reward-channel section): GRPO needs a reward channel or teacher signal (CLI fail-loud, also gated at submit). Group planning (deriveGroups) reads params.orm/prm to expand reward groups; the rule-name list comes from the ormRules registry probe, and model ids are also accepted (one group per id); candidates go into orm's label for the model. The three fields needing extra guidance explicitly override label; generation_batch_size uses paramCfg defaults (i18n label/hint already present). */
     ...ONLINE_RL_PARAMS.map((f) => {
       const cfg = paramCfg(f, onlineRlActive, ONLINE_RL_SCOPE);
       if (f.key === 'orm') {
-        cfg.label = `orm (${t('tf.orm')}; grpo needs at least one. Rule registry: ${ormRules.orm.join(' ') || '(probing, built-in rules such as accuracy are usable)'})`;
+        cfg.label = `orm (${t('tf.orm')}; grpo needs a reward or teacher signal. Rule registry: ${ormRules.orm.join(' ') || '(probing, built-in rules such as accuracy are usable)'})`;
       } else if (f.key === 'prm') {
         cfg.label = `prm (${t('tf.prm')}; optional, can coexist with orm)`;
       } else if (f.key === 'vllm_gpu_memory_utilization') {
@@ -745,7 +771,8 @@ export function TrainNewPage() {
     ...RL_PARAM_UNION.map(({ field, algos }) =>
       paramCfg(
         field,
-        (v) => v.task_type === 'rl' && algos.includes(v.rl_type ?? ''),
+        (v) => v.task_type === 'rl' && algos.includes(v.rl_type ?? '')
+          && (!field.visibleWhen || field.visibleWhen(v)),
         `task_type=rl and rl_type in {${algos.join('/')}}`,
       ),
     ),
@@ -753,6 +780,7 @@ export function TrainNewPage() {
 
   const paramInput = (f: ParamField) => {
     const value = params[f.key];
+    const suggested = paramDefault(f.key, tuner);
     if (f.key === 'target_modules') {
       /* Target-module picker: candidates = common module-name presets + this model's real module names from the model-structure probe (loraModules; old results discarded on model switch). Values are still space-joined into --target_modules and arbitrary names are accepted: candidates are a shortcut, not a whitelist. */
       const values = typeof value === 'string' ? value.split(/\s+/).filter(Boolean) : [];
@@ -800,7 +828,8 @@ export function TrainNewPage() {
         <Field label={t(f.label)} hint={f.hint && t(f.hint)}>
           {/* Defaults are shown as gray text in the input: empty = CLI default, no guessing */}
           <NumberInput
-            value={typeof value === 'number' ? value : undefined}
+            value={value !== undefined && value !== '' && Number.isFinite(Number(value)) ? Number(value) : undefined}
+            suggestedValue={typeof suggested === 'number' ? suggested : undefined}
             placeholder={f.placeholderKey ? t(f.placeholderKey) : f.placeholder}
             onChange={(n) => setParam(f.key, n)}
           />
@@ -809,15 +838,14 @@ export function TrainNewPage() {
     }
     if (f.kind === 'select') {
       /* mode is an exclusive entry: switching must go through changeMode (which also hides/clears server fields) */
-      const onChange = f.key === 'mode' ? changeMode : (v: string) => setParam(f.key, v);
+      const onChange = f.key === 'mode' ? changeMode : (v: string) => setParam(f.key, f.key === 'max_length' ? Number(v) : v);
+      const selected = value === undefined ? (f.key === 'mode' ? 'local' : undefined) : String(value);
+      const options = (f.options ?? []).map((o) => ({ value: o.value, label: o.labelKey ? t(o.labelKey) : o.label }));
+      if (selected && !options.some((o) => o.value === selected)) options.push({ value: selected, label: selected });
       return (
         <Field label={t(f.label)} hint={f.hint && t(f.hint)}>
-          <SelectInput
-            value={typeof value === 'string' ? value : undefined}
-            onChange={onChange}
-            options={(f.options ?? []).map((o) => ({ value: o.value, label: o.labelKey ? t(o.labelKey) : o.label }))}
-            placeholder={f.placeholderKey ? t(f.placeholderKey) : f.placeholder}
-          />
+          <SelectInput value={selected} onChange={onChange} options={options}
+            placeholder={f.placeholderKey ? t(f.placeholderKey) : f.placeholder} />
         </Field>
       );
     }
@@ -847,13 +875,19 @@ export function TrainNewPage() {
         </Field>
       );
     }
+    /* Expo visitors never choose the twinkle-server address: the server runs the task against the
+     * machine's configured gateway whatever the field holds, so the field is shown read-only. */
+    const endpointLocked = f.key === 'server_base_url' && launch === 'expo';
     return (
       <Field label={t(f.label)} hint={f.hint && t(f.hint)}>
-        <Input
-          value={typeof value === 'string' ? value : ''}
+        <DefaultInput
+          value={value === undefined ? '' : String(value)}
+          suggestedValue={suggested}
+          onAcceptDefault={() => { if (suggested !== undefined) setParam(f.key, suggested); }}
           placeholder={f.placeholderKey ? t(f.placeholderKey) : f.placeholder}
           onChange={(e) => setParam(f.key, e.target.value)}
-          className="h-8 text-[13px]"
+          readOnly={endpointLocked}
+          className="h-10 text-sm"
         />
       </Field>
     );
@@ -886,7 +920,7 @@ export function TrainNewPage() {
     );
   };
 
-  /* Run location: the two server fields serve remote only and ray_exp_name serves ray only; all hidden under local (default). Demo mode locks remote: neither the mode selector nor ray_exp_name renders (no local/cluster choice), server fields always shown. The group is hoisted to the top of the training config: decide where to run first, then what. */
+  /* Run location: the two server fields serve remote only and ray_exp_name serves ray only; all hidden under local (default). Demo mode locks remote: neither the mode selector nor ray_exp_name renders (no local/cluster choice), server fields always shown. It leads the page (top section): where to run is picked before anything else; type → model → dataset → core params follow, then collapsed advanced groups. */
   const runLocationSection = {
     title: t('tf.groupRun'),
     content: (
@@ -910,8 +944,15 @@ export function TrainNewPage() {
 
   /* Sections of the CLI form (the original form surface) */
   /* Watched-metrics section: candidates follow task type/algorithm (synced and reset by a state effect); TagInput supports removal and free input. The backend parser is generic over any key=value in a log line. */
+  const defaultWatchMetrics = WATCH_METRICS[taskType === 'rl' ? rlType : taskType] ?? WATCH_METRICS.sft;
+  const changedWatchMetrics = new Set([
+    ...watchMetrics.filter((m) => !defaultWatchMetrics.includes(m)),
+    ...defaultWatchMetrics.filter((m) => !watchMetrics.includes(m)),
+  ]).size;
   const watchMetricsSection = {
     title: t('tn.secMetrics'),
+    advanced: true,
+    configured: changedWatchMetrics,
     hint: t('tn.watchHint'),
     content: (
       <FieldStack>
@@ -929,8 +970,12 @@ export function TrainNewPage() {
     ),
   };
 
-  const cliSections = [
-    /* Run location: the module at the top of the training config (decide where to run first, then what) */
+  const configuredCount = (list: ParamField[]) => list.filter((f) => {
+    const v = params[f.key];
+    return v !== undefined && v !== '' && String(v) !== String(paramDefault(f.key, tuner)) && v !== false;
+  }).length;
+
+  const cliSections: ConfigSection[] = [
     runLocationSection,
     {
       title: t('tn.secType'),
@@ -964,15 +1009,15 @@ export function TrainNewPage() {
                 />
               </Field>
               {/* Algorithm-specific params (the matching RLConfig section): switching algorithm swaps the panel */}
-              {(RL_PARAMS[rlType]?.length ?? 0) > 0 && (
+              {activeRlParams.length > 0 && (
                 <>
                   <div className="text-muted-foreground/80 mt-3.5 mb-2.5 text-[11px] font-medium tracking-[0.08em] uppercase">
                     {t('tn.rlSpecific', { algo: rlType })}
                   </div>
-                  {paramGrid(RL_PARAMS[rlType])}
+                  {paramGrid(activeRlParams)}
                 </>
               )}
-              {/* Reward channels (online family): GRPO requiring at least one is a CLI hard check; the submit gate also blocks when missing */}
+              {/* Reward channels (online family): GRPO requires a reward or teacher signal; the submit gate also blocks when missing */}
               {isOnlineRl && (
                 <>
                   <div className="text-muted-foreground/80 mt-3.5 mb-2.5 text-[11px] font-medium tracking-[0.08em] uppercase">
@@ -987,22 +1032,30 @@ export function TrainNewPage() {
       ),
     },
     {
-      title: t('tn.secModelData'),
+      title: t('tn.modelLabel'),
       content: (
         <FieldStack>
           <Field label={t('tn.modelLabel')} hint={t('tn.modelHint')}>
-            <SearchSelect
-              value={model}
-              onChange={ckptField.onChange}
-              options={modelOptions}
-              placeholder={MODEL_PLACEHOLDER}
+            <ModelPicker value={ckptField.selectedPath ?? model} onChange={ckptField.onChange}
+              groups={sourceModelGroups(modelOptions).map((g) => (isRemoteMode && g.id === 'local'
+                ? /* Remote training runs on the server: local checkpoint paths cannot resolve there (a submitted task fails with a 404 on the model healthz), so the whole local tab grays out with a hover explanation */
+                  { ...g, disabled: true, disabledHint: t('tn.remoteLocalHint') }
+                : g))}
               display={ckptField.display}
-              onEditingChange={setModelEditing}
-              /* The registry has 1000+ entries: without the remote list an empty input doesn't pop the
-                 full list (search results appear after typing); with it the list opens directly */
-              searchOnly={!remoteModels.length}
-            />
+              onEditingChange={setModelEditing} allowCustom clearable />
           </Field>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field label={t('tn.tunerLabel')} hint={isRemoteMode ? t('tn.tunerRemoteHint') : t('tn.tunerHint')}>
+              <SelectInput value={tuner} onChange={(v) => setTuner(v as Tuner)}
+                options={isRemoteMode ? [{ value: 'lora', label: 'LoRA' }] : [
+                  { value: 'lora', label: 'LoRA' }, { value: 'full', label: t('tn.optFull') },
+                  { value: 'trainable_tokens', label: t('tn.optTokens') },
+                ]} />
+            </Field>
+            {tuner === 'lora' && paramInput(LORA_PARAMS[0])}
+          </div>
+          <AdvancedSection title={t('tn.advanced')} configured={configuredCount(LORA_PARAMS.slice(1)) + (params.adapters ? 1 : 0) + (params.resume_from_checkpoint ? 1 : 0) + (params.push_to_hub === true ? 1 : 0)}>
+            {tuner === 'lora' && paramGrid(LORA_PARAMS.slice(1))}
           {isRemoteMode ? (
             /* Continue from this user's remote LoRA (twinkle:// uri, or a hub id typed freely) */
             <Field label={t('tn.resumeFromLabel')} hint={t('tn.resumeFromHint')}>
@@ -1014,12 +1067,20 @@ export function TrainNewPage() {
               />
             </Field>
           ) : (
-            /* LoRA resume: --adapters points at the checkpoint dir produced by training to continue on top of the original adapter. Params keys are CLI flags (command preview and backend assembly share the source). */
+            /* LoRA resume: --adapters points at the checkpoint dir produced by training to continue on top of the original adapter. Params keys are CLI flags (command preview and backend assembly share the source). A picker over the local LoRA checkpoints (the hint names the run and flags it as an adapter); a typed path still works, so the flag remains usable for hub ids and adapters produced elsewhere. */
             <Field label={t('tn.adaptersLabel')} hint={t('tn.adaptersHint')}>
-              <Input
+              <SearchSelect
                 value={String(params.adapters ?? '')}
-                onChange={(e) => setParam('adapters', e.target.value)}
-                placeholder="/root/.trainbench/train/<任务>/output/<run>/checkpoints/checkpoint"
+                onChange={(v) => {
+                  const ckpt = loraCkpts.find((c) => c.path === v);
+                  if (ckpt?.baseModel) ckptField.onChange(v);
+                  else {
+                    ckptField.onChange(model);
+                    setParam('adapters', v);
+                  }
+                }}
+                options={loraCkpts.map(ckptOption)}
+                placeholder={t('tn.adaptersPick')}
               />
             </Field>
           )}
@@ -1031,6 +1092,14 @@ export function TrainNewPage() {
               </div>
             </Field>
           )}
+          </AdvancedSection>
+        </FieldStack>
+      ),
+    },
+    {
+      title: t('tn.datasetLabel'),
+      content: (
+        <FieldStack>
           <Field label={t('tn.datasetLabel')} hint={t('tn.datasetHint')}>
             <TagInput
               values={datasets}
@@ -1070,51 +1139,27 @@ export function TrainNewPage() {
               onFetch={loadPreview}
             />
           )}
-          <Field label={t('tn.valLabel')} hint={t('tn.valHint')}>
-            <TagInput
-              values={valDatasets}
-              onChange={setValDatasets}
-              options={datasetOptions}
-              placeholder={t('tn.optionalPh')}
-            />
-          </Field>
+          <AdvancedSection title={t('tn.valLabel')} configured={valDatasets.length}>
+            <TagInput values={valDatasets} onChange={setValDatasets} options={datasetOptions} placeholder={t('tn.optionalPh')} />
+          </AdvancedSection>
         </FieldStack>
       ),
     },
     {
-      title: t('tn.tunerLabel'),
-      content: (
-        <FieldStack>
-          <Field label="tuner" hint={isRemoteMode ? t('tn.tunerRemoteHint') : t('tn.tunerHint')}>
-            <SelectInput
-              value={tuner}
-              onChange={(v) => setTuner(v as Tuner)}
-              options={isRemoteMode ? [{ value: 'lora', label: 'LoRA' }] : [
-                { value: 'lora', label: 'LoRA' },
-                { value: 'full', label: t('tn.optFull') },
-                { value: 'trainable_tokens', label: t('tn.optTokens') },
-              ]}
-            />
-          </Field>
-          {tuner === 'lora' && (
-            /* LoRA-specific params live in a light-tinted sub-block: separated from common params, disappears entirely when switching to full-parameter */
-            <div className="bg-muted/40 border-border/60 rounded-lg border p-3.5">
-              <div className="text-muted-foreground/80 mb-2.5 text-[11px] font-medium tracking-[0.08em] uppercase">
-                {t('tn.loraSpecific')}
-              </div>
-              {paramGrid(LORA_PARAMS)}
-            </div>
-          )}
-        </FieldStack>
-      ),
+      title: t('tf.groupHparam'),
+      content: <FieldStack>{paramGrid(ALL_PARAMS.filter((f) => CORE_PARAM_KEYS.includes(f.key)))}</FieldStack>,
     },
-    /* The run-location group was hoisted to the head of cliSections; only the remaining groups render here */
     ...TRAIN_PARAMS.filter((g) => g.group !== 'tf.groupRun').map((g) => ({
-      title: t(g.group),
-      content: <FieldStack>{paramGrid(g.fields)}</FieldStack>,
+      title: g.group === 'tf.groupHparam' ? `${t('tf.groupHparam')} · ${t('tn.advanced')}` : t(g.group),
+      advanced: true,
+      configured: configuredCount(g.fields.filter((f) => !CORE_PARAM_KEYS.includes(f.key))),
+      content: <FieldStack>{paramGrid(g.fields.filter((f) => !CORE_PARAM_KEYS.includes(f.key)))}</FieldStack>,
     })),
+
     {
       title: t('tn.secPlugins'),
+      advanced: true,
+      configured: plugins.length,
       content: (
         <FieldStack>
           <Field
@@ -1187,6 +1232,8 @@ export function TrainNewPage() {
   return (
     <ConfigFormShell
       module={MODULES.train}
+      /* Train's form is the module home (/train); history is a sibling tab, so the shared 'back to list' link would point at this page */
+      hideBack
       title={t('tn.newTrain')}
       desc={t('tn.descCli', { taskType })}
       preview={preview}
@@ -1204,13 +1251,12 @@ export function TrainNewPage() {
       fields={fields}
       extraArgs={extraArgs}
       onExtraArgsChange={setExtraArgs}
-      warning={t('tn.tipCli')}
       actions={
         <Button onClick={() => void submit()} disabled={submitting}>
           <Zap /> {submitting ? t('tn.launching') : t('tn.launchBtn')}
         </Button>
       }
-      sections={cliSections}
+      sections={[...cliSections.filter((s) => !s.advanced), ...cliSections.filter((s) => s.advanced)]}
       onSubmit={() => submit()}
       assistantAutoOpen={Boolean(prefill?.context)}
       assistantIntro={prefill?.context ? prefillIntro('train', prefill) : undefined}

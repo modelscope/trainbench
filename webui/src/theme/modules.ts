@@ -94,6 +94,12 @@ export const NAV_GROUPS: ModuleKey[][] = [
   ['scripts', 'plugins'],
 ];
 
+export const CONFIGURE_MODULES: ReadonlySet<ModuleKey> = new Set(['train', 'workflow', 'deploy', 'eval', 'export']);
+
+export function moduleHistoryPath(module: ModuleMeta): string {
+  return CONFIGURE_MODULES.has(module.key) ? `${module.path}/history` : module.path;
+}
+
 /** Resolve the owning module from the current pathname, falling back to chat when not found */
 export function moduleOf(pathname: string): ModuleMeta {
   const hit = MODULE_ORDER.map((k) => MODULES[k]).find(

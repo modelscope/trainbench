@@ -125,7 +125,7 @@ export function homeTools({ userRequest, onPendingCreate, conv, model }: HomeToo
       properties: {
         model: { type: 'string', description: 'Model hub id or local path, e.g. Qwen/Qwen2.5-7B-Instruct' },
         task_type: { type: 'string', enum: ['sft', 'pt', 'rl'], description: 'Training command, default sft' },
-        rl_type: { type: 'string', description: 'Algorithm when task_type=rl: dpo/kto/orpo/cpo/simpo/rm/grpo/ppo/rft/gkd/opsd/mopd' },
+        rl_type: { type: 'string', description: 'Algorithm when task_type=rl: dpo/kto/orpo/cpo/simpo/rm/grpo/ppo/rft/gkd' },
         datasets: { type: 'array', items: { type: 'string' }, description: 'Training dataset ids or local paths' },
         val_datasets: { type: 'array', items: { type: 'string' }, description: 'Validation datasets (optional)' },
         tuner: { type: 'string', enum: ['lora', 'full', 'trainable_tokens'], description: 'Tuner, default lora' },
@@ -451,7 +451,7 @@ export function homeTools({ userRequest, onPendingCreate, conv, model }: HomeToo
           /* Running state carries duration plus the last log line: one call shows all in-flight scripts (replacing repeated read_script_log polling) */
           lines.push(
             ...tasks.map((t) => {
-              const mins = Math.max(1, Math.round((Date.now() - new Date(`${t.startedAt.replace(' ', 'T')}Z`).getTime()) / 60_000));
+              const mins = Math.max(1, Math.round((Date.now() - new Date(t.startedAt.replace(' ', 'T')).getTime()) / 60_000));
               const dur = t.status === 'running' ? ` (running ${mins} min; the originating conversation is woken on completion)` : '';
               return `- ${t.id} · ${t.status}${dur} · ${t.name ?? t.script}`;
             }),

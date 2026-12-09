@@ -5,6 +5,14 @@
 import { apiBase, apiFetch, sessionKeyHeader } from './base';
 import type { ChatMessage, ToolCall } from './models';
 
+/** Id of a new conversation. The server addresses a conversation (history, approvals) by this id alone, so it
+ * must not be guessable. randomUUID only exists in a secure context (https or localhost); when TrainBench is
+ * opened over plain http on another machine's address, getRandomValues (available everywhere) is used. */
+export function newConvId(): string {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 /** Dynamic tool definition submitted by the page (isomorphic to PageToolSpec in server/turnEngine.ts; mirrored here because type-only cannot be shared across ends) */
 export interface PageToolSpec {
   name: string;

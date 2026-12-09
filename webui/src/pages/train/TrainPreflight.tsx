@@ -113,7 +113,7 @@ export function StructurePanel({
   const inspectionNode = useInspectionNode(model, tuner, params, extraArgs, backend, parallel);
   return (
     <Panel title={t('pre.trainableStructure')}>
-      <div className="flex h-[640px] flex-col">
+      <div className={model.trim() && !editing ? 'flex h-[520px] flex-col' : 'flex min-h-20 flex-col'}>
         {model.trim() && !editing ? (
           <ModelStructurePanel node={inspectionNode} />
         ) : (

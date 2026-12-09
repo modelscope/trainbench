@@ -32,7 +32,7 @@ import { useT } from '@/i18n';
 import { CopyText } from './CopyText';
 import { CodeBlock } from './CodeBlock';
 import { RenameDialog, type RenameTarget } from './RenameDialog';
-import type { ModuleMeta } from '@/theme/modules';
+import { moduleHistoryPath, type ModuleMeta } from '@/theme/modules';
 import type { TaskItem } from '@/mock/types';
 
 export interface DetailTab {
@@ -160,6 +160,9 @@ export function TaskDetailShell({
   stopTooltip,
   onAssistant,
   onResume,
+  backTo,
+  commandCollapsed,
+  loading,
 }: {
   module: ModuleMeta;
   tasks: TaskItem[];
@@ -181,9 +184,16 @@ export function TaskDetailShell({
   onAssistant?: () => void;
   /** Resume-from-checkpoint callback; omit to hide the button. The page decides when resuming is possible (failed/stopped with a checkpoint) - the shell only presents it. */
   onResume?: (id: string) => Promise<void>;
+  /** Where the back link and the not-found button go; defaults to the module's list route. Modules whose list is not at the module path (train: /train is the form, /train/history the list) pass it explicitly. */
+  backTo?: string;
+  /** Fold the creation command behind a one-line summary. A finished run leads with its outcome; the command that produced it stays one click away. */
+  commandCollapsed?: boolean;
+  /** The task list has not come back yet. Without it the first frame after a refresh renders 'task not found' until the first poll lands. */
+  loading?: boolean;
 }) {
   const { id } = useParams();
   const navigate = useNavigate();
+  const listPath = backTo ?? moduleHistoryPath(module);
   const { t } = useT();
   const [renaming, setRenaming] = useState<RenameTarget | null>(null);
   const task = tasks.find((task) => task.id === id);
@@ -200,12 +210,15 @@ export function TaskDetailShell({
   }, [hash, tasks]);
 
   if (!task) {
+    if (loading) {
+      return <div className="text-muted-foreground py-24 text-center text-sm">{t('shell.taskLoading')}</div>;
+    }
     return (
       <div className="flex flex-col items-center gap-4 py-24">
         <div className="text-muted-foreground text-sm">
           {t('shell.taskNotFound', { id: id ?? '' })}
         </div>
-        <ActionButton onClick={() => navigate(module.path)}>{t('shell.backTo', { module: t(module.label) })}</ActionButton>
+        <ActionButton onClick={() => navigate(listPath)}>{t('shell.backTo', { module: t(module.label) })}</ActionButton>
       </div>
     );
   }
@@ -236,7 +249,7 @@ export function TaskDetailShell({
         titleExtra={<StatusTag status={task.status} />}
         back={
           <Link
-            to={module.path}
+            to={listPath}
             className="text-muted-foreground hover:text-foreground mb-2 inline-flex items-center gap-1 text-[12.5px] transition-colors"
           >
             <ChevronLeft size={12} /> {t(module.label)}
@@ -342,7 +355,18 @@ export function TaskDetailShell({
             title={t('task.metaCommand')}
             extra={<span className="text-muted-foreground text-xs">{t('task.copyCommandHint')}</span>}
           >
-            <CodeBlock code={task.createCommand} />
+            {commandCollapsed ? (
+              <details>
+                <summary className="text-muted-foreground hover:text-foreground cursor-pointer text-[13px] transition-colors">
+                  {t('task.showCommand')}
+                </summary>
+                <div className="mt-3">
+                  <CodeBlock code={task.createCommand} />
+                </div>
+              </details>
+            ) : (
+              <CodeBlock code={task.createCommand} />
+            )}
           </Panel>
         )}
 
@@ -393,8 +417,8 @@ export function Panel({
   return (
     <div className="bg-card border-border overflow-hidden rounded-lg border shadow-2xs">
       {title && (
-        <div className="flex items-center justify-between gap-3 px-4 pt-3">
-          <span className="text-foreground inline-flex items-center gap-1.5 text-[13.5px] font-medium">
+        <div className="flex items-center justify-between gap-3 px-5 pt-5">
+          <span className="text-foreground inline-flex items-center gap-2 text-base font-semibold">
             {title}
             {hint && (
               <Tooltip>
@@ -410,7 +434,7 @@ export function Panel({
           {extra}
         </div>
       )}
-      <div className={padded ? 'px-4 pt-3 pb-4' : ''}>{children}</div>
+      <div className={padded ? 'px-5 pt-4 pb-5' : ''}>{children}</div>
     </div>
   );
 }

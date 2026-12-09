@@ -10,7 +10,6 @@ import { PageAssistant } from '@/components/PageAssistant';
 import { useSettings } from '@/settings/SettingsContext';
 import { mapTaskStatus, type TaskItem } from '@/mock/types';
 import { getScriptLog, listScripts, renameScript, stopScript, type ScriptTaskInfo } from '@/api/scripts';
-import { renameRecent } from '@/store/recent';
 import { useT } from '@/i18n';
 import { toast } from 'sonner';
 
@@ -39,6 +38,7 @@ export function ScriptsDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [loaded, setLoaded] = useState(false);
   /* Raw task table: rerun needs script/args */
   const [raw, setRaw] = useState<ScriptTaskInfo[]>([]);
   const [log, setLog] = useState<string[]>([]);
@@ -54,6 +54,7 @@ export function ScriptsDetailPage() {
     } catch {
       /* keep last frame */
     }
+    setLoaded(true);
   }, []);
 
   useEffect(() => {
@@ -89,6 +90,7 @@ export function ScriptsDetailPage() {
       <TaskDetailShell
         module={MODULES.scripts}
         tasks={tasks}
+        loading={!loaded}
         tabs={tabs}
         activeTab="log"
         onAssistant={() => setAssistantOpen(true)}
@@ -110,8 +112,6 @@ export function ScriptsDetailPage() {
           id
             ? async (_id, name) => {
                 await renameScript(_id, name);
-                /* The sidebar 'Recent' list stores the label snapshot taken at start; keep it in sync after renames */
-                renameRecent(`scripts:${_id}`, name);
                 await refresh();
               }
             : undefined

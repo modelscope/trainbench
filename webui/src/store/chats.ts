@@ -13,6 +13,10 @@ export interface ChatMeta {
   updatedAt: number;
   /** Owning page (ModuleKey). Chats created by a page assistant (PageAssistant) carry it and are listed only in that page's assistant panel, not in ChatPage. Default = home chat; neither side shows the other's chats. */
   page?: string;
+  /** Last used layout of the chat: 'compare' chats reopen as multi-column with the recorded combination, 'single' chats reopen single (a visit ending mid-compare does not make the chat a compare one). Absent on legacy chats = single. */
+  mode?: 'compare' | 'single';
+  /** Column combination of the last compare use (order = column order); replaced whenever the user re-picks models in the compare picker. Kept when the chat is switched back to single, so flipping the toggle again restores the old columns. */
+  models?: string[];
 }
 
 const KEY = 'trainbench-chats';
@@ -60,6 +64,16 @@ export function pushChat(id: string, title: string, page?: string) {
     { ...(prev ?? { id, title, ...(page ? { page } : {}) }), updatedAt: Date.now() },
     ...items.filter((c) => c.id !== id),
   ];
+  persist();
+  listeners.forEach((l) => l());
+}
+
+/** Record the chat's last used layout. compare stores the model combination (a re-pick replaces the old one); single leaves the combination untouched, so toggling compare again restores the previous columns. No-op before the chat is registered (the hero's first send registers first, then records). */
+export function setChatMode(id: string, mode: 'compare' | 'single', models?: string[]) {
+  if (!items.some((c) => c.id === id)) return;
+  items = items.map((c) =>
+    c.id === id ? { ...c, mode, ...(mode === 'compare' && models?.length ? { models } : {}) } : c,
+  );
   persist();
   listeners.forEach((l) => l());
 }

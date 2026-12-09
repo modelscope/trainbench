@@ -48,7 +48,7 @@ export interface Settings {
   serverApiKey: string | null;
   /** Default chat sampling params */
   chatDefaults: ChatDefaults;
-  /** ModelScope personal access token (PAT): auth credential for the default model in research chats and the Tinker service. Local mode stores it in the local settings file; expo mode keeps it only in browser session memory */
+  /** ModelScope personal access token (PAT): auth credential for the default model in research chats and the Twinkle service. Local mode stores it in the local settings file; expo mode keeps it only in browser session memory */
   msToken: string;
   /** HuggingFace access token: credential for downloading gated/private models when hub=hf (HF_TOKEN). When empty, falls back to the standard HF_TOKEN env var in the shell. Local mode stores it in the local settings file; expo mode keeps it only in browser session memory */
   hfToken: string;
@@ -58,7 +58,8 @@ export interface Settings {
   hub: HubMode;
 }
 
-const DEFAULTS: Settings = {
+/** Factory defaults: the preferences page "chat params" group's reset button is driven from this single source */
+export const DEFAULTS: Settings = {
   tipsEnabled: true,
   showHeroCases: true,
   locale: 'zh',

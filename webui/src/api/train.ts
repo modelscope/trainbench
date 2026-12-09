@@ -48,6 +48,9 @@ export interface TrainTaskInfo {
   updatedAt?: string;
   step?: number;
   totalSteps?: number;
+  /** Wall-clock progress from v5's step-line suffix ('0:53:41' / '0:10:00'); absent for older training sides */
+  elapsed?: string;
+  eta?: string;
   metrics: TrainMetric[];
 }
 
@@ -90,6 +93,12 @@ export async function startTrain(input: {
 
 export async function stopTrain(id: string): Promise<void> {
   const res = await apiFetch(`${apiBase()}/api/train/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(tStatic('api.stopFailed', { status: res.status }));
+}
+
+/** Delete a finished task's record from the list (task table entry + history index entry). The run directory with checkpoints stays on disk; refused while running/starting. */
+export async function deleteTrainRecord(id: string): Promise<void> {
+  const res = await apiFetch(`${apiBase()}/api/train/${encodeURIComponent(id)}?purge=1`, { method: 'DELETE' });
   if (!res.ok) throw new Error(tStatic('api.stopFailed', { status: res.status }));
 }
 
@@ -154,7 +163,7 @@ export function trainTaskLabel(t: TrainTaskInfo): string {
 }
 
 /** One spawn argument as a terminal word: an argument holding whitespace or a shell metacharacter is single-quoted, and a quote inside it is written the POSIX way (close the run, an escaped quote, reopen), so the pasted command hands the CLI the same argument the task was spawned with. */
-function shellWord(arg: string): string {
+export function shellWord(arg: string): string {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 

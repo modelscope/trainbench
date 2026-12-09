@@ -32,7 +32,9 @@
 #                            never written back or echoed; expo keeps tokens per browser session)
 #   TRAINBENCH_HUB=ms|hf     hub for model/dataset downloads (default modelscope)
 #   TRAINBENCH_HOME          data root; keep it on a persistent volume (/mnt/workspace on the Studio)
-#   TRAINBENCH_ALLOWED_HOSTS extra Host names of the proxy in front (comma-separated; 'true' = any)
+#   TRAINBENCH_ALLOWED_HOSTS clients that may connect, comma-separated: IPs are matched against the
+#                            request's source address (the proxy's address behind one), host names against
+#                            its Host header; 'true' = any client
 #   SWIFT_PYTHON             python for task subprocesses (default /opt/swift-venv/bin/python when installed)
 #
 # Local training (mode=local/code/ray on this host) additionally needs the training stack itself

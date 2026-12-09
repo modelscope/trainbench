@@ -58,7 +58,6 @@ export function TrainListPage() {
         tasks={tasks}
         onAssistant={() => setAssistantOpen(true)}
         options={{
-          createText: t('tn.newTrain'),
           sourceLabel: t('tdl.sourceModel'),
           showProgress: true,
           showCompare: true,

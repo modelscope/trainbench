@@ -37,7 +37,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { contentHeight } from '@/layout/metrics';
 import { MODULES } from '@/theme/modules';
 import { features } from '@/config/features';
-import { deleteChat, pushChat, useChats, type ChatMeta } from '@/store/chats';
+import { deleteChat, pushChat, setChatMode, useChats, type ChatMeta } from '@/store/chats';
 import { pushRecent, removeRecent } from '@/store/recent';
 import { listModels, listMsModels, mergeMsModels, type ChatMessage, type ModelConfig, type ToolCall } from '@/api/models';
 import { RESEARCH_GUIDANCE, WEB_SEARCH_SYSTEM, WORKBENCH_GUIDE } from '@/agent/builtin';
@@ -158,7 +158,7 @@ function Composer({ big, state }: { big?: boolean; state: ComposerState }) {
     <div
       className={cn(
         'bg-card border-border w-full rounded-2xl border p-3.5',
-        big && 'max-w-[720px] shadow-lg',
+        big && 'max-w-[800px] shadow-lg',
       )}
     >
       {/* Height doesn't use antd's autoSize: the shadcn textarea has field-sizing-content and grows with content, so a single max-h equals the old maxRows. */}
@@ -219,14 +219,17 @@ function Composer({ big, state }: { big?: boolean; state: ComposerState }) {
         </label>
         <Chip active={state.web} onClick={() => state.setWeb(!state.web)} icon={<Globe />} label={t('chat.webSearch')} />
         <Chip active={state.code} onClick={() => state.setCode(!state.code)} icon={<FlaskConical />} label={t('nav.research')} />
-        <div className="ms-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
+        {/* Width adapts to the model name: flex-1 (basis 0) lets the outer flex-wrap keep this group on the
+            same row regardless of the label length -- the group then fills the leftover space and the picker
+            shrinks (truncate) inside it under pressure, so a long model id never breaks the row */}
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-2">
           {/* When there are no model configs the picker still opens: the trailing entry jumps to the token settings anchor instead of looking dead */}
           <ModelPicker
             value={state.model}
             onChange={state.setModel}
             groups={state.modelGroups}
             disabled={state.streaming}
-            className="h-9 w-auto max-w-56 rounded-lg px-2.5 text-sm shadow-none"
+            className="h-9 w-auto max-w-full rounded-lg px-2.5 text-sm shadow-none"
           />
           {/* 权限只影响本会话工具审批，不授予额外系统访问权。 */}
           <DropdownMenu>
@@ -236,7 +239,7 @@ function Composer({ big, state }: { big?: boolean; state: ComposerState }) {
                 variant="ghost"
                 size="sm"
                 className={cn(
-                  'text-foreground h-9 gap-1.5 rounded-lg px-2.5 text-sm font-normal',
+                  'text-foreground h-9 shrink-0 gap-1.5 rounded-lg px-2.5 text-sm font-normal',
                   state.noApproval && 'bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary font-medium',
                 )}
               >
@@ -245,16 +248,19 @@ function Composer({ big, state }: { big?: boolean; state: ComposerState }) {
                 <ChevronDown className="opacity-60" />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-[188px]">
+            <DropdownMenuContent align="end" className="min-w-[240px]">
               <DropdownMenuItem onClick={() => state.setNoApproval(false)}>
                 <span className="flex-1">{t('chat.approvalRequired')}</span>
                 {!state.noApproval && <Check size={14} />}
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => state.setNoApproval(true)}>
-                <span className="flex-1">{t('chat.approvalSkip')}</span>
-                {state.noApproval && <Check size={14} />}
+              {/* The hint is this option's own second line: scoped inside the item, it cannot read as a caption for the whole menu */}
+              <DropdownMenuItem onClick={() => state.setNoApproval(true)} className="items-start">
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span>{t('chat.approvalSkip')}</span>
+                  <span className="mt-0.5 text-xs leading-5 font-normal text-muted-foreground">{t('chat.fullAccessHint')}</span>
+                </span>
+                {state.noApproval && <Check size={14} className="mt-0.5 shrink-0" />}
               </DropdownMenuItem>
-              <p className="max-w-64 border-t px-2 py-2 text-xs leading-5 text-muted-foreground">{t('chat.fullAccessHint')}</p>
             </DropdownMenuContent>
           </DropdownMenu>
           {/* Send / stop button: switches to stop while streaming; without it a long generation or chained tool rounds can only be waited out. Stop goes through AbortController and keeps the deltas already received. Feedback trio: press scale (active:scale), breathing halo while streaming (ping), and a spinning 'stopping' state after click since abort takes effect with a delay (e.g. a running tool); the spinner makes 'accepted' visible on the button. */}
@@ -791,6 +797,10 @@ export function ChatPage() {
 
   /* Restore the conversation's primary column: keep the selected bucket if it has messages (manual switches and model-change moves are respected); otherwise select the bucket with the most messages. On refresh the convParam effect runs before the fetch (turns still empty), so the restore is redone by pullServerTurns once the server buckets arrive; otherwise single mode would stay on the default model and show an empty column while the messages sit in another model's bucket */
   const restoreBucketModel = (conv: string, buckets: Record<string, ChatMessage[]>) => {
+    /* Reopen the chat in its last used layout: compare chats come back as multi-column with the recorded combination (a re-pick had replaced it), single chats come back single even if the visit ended mid-compare. Runs before the early return: the bucket check below only picks which single column to show */
+    const meta = chats.find((c) => c.id === conv);
+    setCompare(meta?.mode === 'compare');
+    if (meta?.mode === 'compare' && meta.models?.length) setModels(meta.models);
     if ((buckets[single] ?? []).length) return;
     let best = '';
     let bestLen = 0;
@@ -1155,6 +1165,8 @@ export function ChatPage() {
         : text
       : t('chat.imageTitle', { n: attachments.length });
     pushChat(conv, title);
+    /* A compare first-send opens a compare chat: record the mode + combination so reopening restores the columns (a later re-pick replaces them) */
+    if (compare) setChatMode(conv, 'compare', models);
     setStarted(true);
     /* Synthesized messages do not clear the user's draft and attachments (they stay in the composer for the next normal send) */
     if (!preset) {
@@ -1584,18 +1596,33 @@ export function ChatPage() {
           </div>
           <div className="text-foreground text-[26px] font-semibold">{t('chat.heroTitle')}</div>
         </div>
-        {/* The history entry sits above the input on the right (half the outer rhythm as spacing to group them), aligned to the input width. No placeholder without history; the home page stays a single clean input. */}
-        <div className="flex w-full max-w-[720px] flex-col items-center gap-3">
-          {chats.length > 0 && (
-            <div className="flex w-full justify-end">
-              <Button
-                variant="ghost"
-                size="sm"
-                className="text-muted-foreground hover:text-foreground h-7 gap-1.5 px-2.5 text-xs font-normal"
-                onClick={() => setStarted(true)}
-              >
-                <History size={13} /> {t('chat.history')}
-              </Button>
+        {/* Entries sit above the input on the right (half the outer rhythm as spacing to group them), aligned to the input width. 'Compare' opens the compare composer straight away -- the toggle previously lived only on the in-conversation header, so the hero had no direct compare entry and starting a comparison meant entering a past conversation first. 'History' appears once there is history; with neither, the home page stays a single clean input. */}
+        <div className="flex w-full max-w-[800px] flex-col items-center gap-3">
+          {(features.chatCompare || chats.length > 0) && (
+            <div className="flex w-full justify-end gap-1.5">
+              {features.chatCompare && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-muted-foreground hover:text-foreground h-7 gap-1.5 px-2.5 text-xs font-normal"
+                  onClick={() => {
+                    setCompare(true);
+                    setStarted(true);
+                  }}
+                >
+                  <Columns2 size={13} /> {t('chat.compare')}
+                </Button>
+              )}
+              {chats.length > 0 && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-muted-foreground hover:text-foreground h-7 gap-1.5 px-2.5 text-xs font-normal"
+                  onClick={() => setStarted(true)}
+                >
+                  <History size={13} /> {t('chat.history')}
+                </Button>
+              )}
             </div>
           )}
           <Composer big state={composer} />
@@ -1643,7 +1670,12 @@ export function ChatPage() {
           features.chatCompare ? (
             <SegmentedControl
               value={compare ? 'compare' : 'single'}
-              onChange={(v) => setCompare(v === 'compare')}
+              onChange={(v) => {
+                const next = v === 'compare';
+                setCompare(next);
+                /* The chat remembers the last used layout: flipping the toggle rewrites the record (back to single keeps the combination for a later flip) */
+                if (activeConv) setChatMode(activeConv, next ? 'compare' : 'single', next ? models : undefined);
+              }}
               options={[
                 { value: 'single', label: t('chat.single') },
                 {
@@ -1681,7 +1713,18 @@ export function ChatPage() {
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <span className="text-muted-foreground text-[13px]">{t('chat.compareModels')}</span>
                 {/* Checkboxes rather than a multiple dropdown: with only 5 options, ticking is fewer steps. max=3 is a layout limit; more columns make each too narrow to read a full answer. */}
-                <ModelPicker groups={modelGroups} values={models} onValuesChange={setModels} max={3} disabled={streaming} className="w-72" />
+                <ModelPicker
+                  groups={modelGroups}
+                  values={models}
+                  onValuesChange={(vals) => {
+                    setModels(vals);
+                    /* Re-picking replaces the recorded combination right away, so the chat reopens with the new columns even if the send never happens */
+                    if (activeConv) setChatMode(activeConv, 'compare', vals);
+                  }}
+                  max={3}
+                  disabled={streaming}
+                  className="w-72"
+                />
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Badge variant="outline" className="cursor-help">

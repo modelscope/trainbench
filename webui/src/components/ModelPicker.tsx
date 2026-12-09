@@ -55,8 +55,15 @@ export function ModelPicker({ value, onChange, groups, display, className, disab
   const panel = useRef<HTMLDivElement>(null);
   const choices = groups.flatMap((g) => g.options);
   const selected = choices.find((o) => o.value === value && !o.onSelect);
+  /* Trigger text stays compact: hub ids drop the org prefix (Qwen/Qwen3 -> Qwen3; the full id remains in the
+     dropdown list and is what actually gets sent), and every label is capped so a long id cannot stretch the
+     trigger even when the row has room. display overrides (checkpoint echoes like "base:ckpt") are already
+     short forms, so they skip the strip but still get capped. */
+  const raw = display || selected?.label || value || '';
+  const short = display ? raw : raw.includes('/') ? raw.split('/').pop()! : raw;
+  const capped = short.length > 24 ? `${short.slice(0, 24)}…` : short;
   const label = values?.length ? t('picker.selectedCount', { n: values.length })
-    : display || selected?.label || value || t('picker.selectModel');
+    : capped || t('picker.selectModel');
   const changeOpen = (next: boolean) => {
     setOpen(next);
     onEditingChange?.(next);

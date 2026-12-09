@@ -64,7 +64,6 @@ export function ExportListPage() {
         tasks={tasks}
         onAssistant={() => setAssistantOpen(true)}
         options={{
-          createText: t('exp.newExport'),
           sourceLabel: t('exp.sourceLabel'),
           onRefresh: refresh,
           onRename: async (id, name) => {

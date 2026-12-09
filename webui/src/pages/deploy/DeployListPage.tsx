@@ -53,7 +53,6 @@ export function DeployListPage() {
         tasks={tasks}
         onAssistant={() => setAssistantOpen(true)}
         options={{
-          createText: t('dp.newDeploy'),
           sourceLabel: t('tn.modelLabel'),
           showEndpoint: true,
           onRefresh: refresh,

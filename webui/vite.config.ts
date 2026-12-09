@@ -134,6 +134,14 @@ function loadTrainbenchSettings(): TrainbenchSettingsFile {
   return { ...saved, ...(msToken ? { msToken } : {}), ...(hfToken ? { hfToken } : {}) };
 }
 
+/** Pick a copy variant by the UI locale (settings file re-read per call): error bodies, toasts and the
+    [TrainBench] system lines pushed into task logs all follow the interface language (2026-12-09, user call —
+    previously task-log lines were Chinese-only by design). Lines already written to a log stay in the language
+    of their moment: they are records, not live UI. */
+function errMsg(zh: string, en: string): string {
+  return (loadTrainbenchSettings() as { locale?: string }).locale === 'en' ? en : zh;
+}
+
 function saveTrainbenchSettings(next: Record<string, unknown>): void {
   const home = swiftHome();
   if (!existsSync(home)) mkdirSync(home, { recursive: true });
@@ -1179,7 +1187,7 @@ async function waitUntilReady(task: DeployTask & { proc?: ChildProcess }): Promi
   /* Not ready after 15 minutes: mark as failed instead of staying in 'starting' forever; the log names the probed port so the state can be diagnosed. The process is kept so a slow-starting large model can still be judged manually and stopped. */
   if (task.status === 'starting') {
     task.status = 'failed';
-    pushLog(task, `[TrainBench] 端口 ${task.port} 15 分钟内未就绪，部署判为失败；查看上方日志排因，无用则停止任务释放显卡`);
+    pushLog(task, errMsg(`[TrainBench] 端口 ${task.port} 15 分钟内未就绪，部署判为失败；查看上方日志排因，无用则停止任务释放显卡`, `[TrainBench] Port ${task.port} not ready within 15 minutes; deploy judged failed. Check the log above for the cause, or stop the task to free the GPUs`));
   }
 }
 
@@ -1422,7 +1430,7 @@ async function runEvalChain(task: EvalTask): Promise<void> {
       proc.stdout?.on('data', onChunk);
       proc.stderr?.on('data', onChunk);
       proc.on('error', (e) => {
-        pushEvalLog(task, `[TrainBench] eval spawn 失败: ${e}`);
+        pushEvalLog(task, errMsg(`[TrainBench] eval spawn 失败: ${e}`, `[TrainBench] eval spawn failed: ${e}`));
         resolvePromise(-1);
       });
       proc.on('exit', (c) => resolvePromise(c ?? -1));
@@ -1430,11 +1438,11 @@ async function runEvalChain(task: EvalTask): Promise<void> {
     task.proc = undefined;
     if (task.status !== 'running') break; /* Stopped: exit comes from kill, do not advance */
     if (code !== 0) {
-      pushEvalLog(task, `[TrainBench] ${item.dataset} 评测失败 (exit ${code})，后续评测集不再执行`);
+      pushEvalLog(task, errMsg(`[TrainBench] ${item.dataset} 评测失败 (exit ${code})，后续评测集不再执行`, `[TrainBench] eval on ${item.dataset} failed (exit ${code}); the remaining datasets are skipped`));
       task.status = 'failed';
       break;
     }
-    pushEvalLog(task, `[TrainBench] ${item.dataset} 完成`);
+    pushEvalLog(task, errMsg(`[TrainBench] ${item.dataset} 完成`, `[TrainBench] eval on ${item.dataset} completed`));
   }
   /* A stop may land between the last dataset's exit and this point: do not overwrite the already-decided terminal state */
   if (task.status === 'running') task.status = 'done';
@@ -1533,7 +1541,7 @@ function runExportTask(task: ExportTask): void {
     buf.toString('utf-8').split('\n').filter(Boolean).forEach((l) => pushExportLog(task, l));
   proc.stdout?.on('data', onChunk);
   proc.stderr?.on('data', onChunk);
-  proc.on('error', (e) => pushExportLog(task, `[TrainBench] export spawn 失败: ${e}`));
+  proc.on('error', (e) => pushExportLog(task, errMsg(`[TrainBench] export spawn 失败: ${e}`, `[TrainBench] export spawn failed: ${e}`)));
   proc.on('exit', (code) => {
     task.proc = undefined;
     /* Exit caused by a stop (SIGTERM) is not a failure */
@@ -1544,7 +1552,7 @@ function runExportTask(task: ExportTask): void {
     }
     if (code === 0) {
       task.status = 'done';
-      pushExportLog(task, '[TrainBench] 导出完成');
+      pushExportLog(task, errMsg('[TrainBench] 导出完成', '[TrainBench] Export completed'));
       try {
         task.artifacts = readdirSync(task.outputDir)
           .filter((f) => f !== 'output.log')
@@ -1558,7 +1566,7 @@ function runExportTask(task: ExportTask): void {
       }
     } else {
       task.status = 'failed';
-      pushExportLog(task, `[TrainBench] 导出失败 (exit ${code ?? -1})`);
+      pushExportLog(task, errMsg(`[TrainBench] 导出失败 (exit ${code ?? -1})`, `[TrainBench] Export failed (exit ${code ?? -1})`));
     }
     const { proc: _proc, log: _log, ...exportSnapshot } = task;
     recordHistory('export', exportSnapshot as Record<string, unknown>);
@@ -1660,9 +1668,16 @@ interface TrainTask {
   proc?: ChildProcess;
 }
 
-/** Activity timestamp (same format as startedAt; ISO strings sort chronologically as strings) */
+/** Wall-clock stamp in the machine's local timezone (CST on this host), 'YYYY-MM-DD HH:mm:ss'. Deliberately matches the run-directory names (v0-...), log lines and file mtimes so every surface shares one clock; the previous toISOString() form stored UTC and the UI showed a time 8h off from local. Naive local strings still sort chronologically as strings. */
+function localStamp(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+/** Activity timestamp (same format as startedAt; naive local strings sort chronologically as strings) */
 function touchStamp(): string {
-  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+  return localStamp();
 }
 
 const trainTasks = new Map<string, TrainTask>();
@@ -1904,7 +1919,7 @@ function writeTrainLineage(task: TrainTask): void {
         }
       : {}),
     checkpoints,
-    updatedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+    updatedAt: localStamp(),
   };
   try {
     const dir = dirname(trainLineageFile(task.outputDir));
@@ -2200,7 +2215,7 @@ function runTrainTask(task: TrainTask): void {
       .forEach((l) => pushTrainLog(task, l));
   proc.stdout?.on('data', onChunk);
   proc.stderr?.on('data', onChunk);
-  proc.on('error', (e) => pushTrainLog(task, `[TrainBench] train spawn 失败: ${e}`));
+  proc.on('error', (e) => pushTrainLog(task, errMsg(`[TrainBench] train spawn 失败: ${e}`, `[TrainBench] train spawn failed: ${e}`)));
   proc.on('exit', (code) => {
     task.proc = undefined;
     /* The exit code is persisted before the status flip (same convention as script tasks): if TrainBench restarts between the two steps, adoption/liveness checks read exit_code for the terminal state without depending on this callback completing. */
@@ -2218,10 +2233,10 @@ function runTrainTask(task: TrainTask): void {
     }
     if (code === 0) {
       task.status = 'done';
-      pushTrainLog(task, '[TrainBench] 训练完成');
+      pushTrainLog(task, errMsg('[TrainBench] 训练完成', '[TrainBench] Training completed'));
     } else {
       task.status = 'failed';
-      pushTrainLog(task, `[TrainBench] 训练失败 (exit ${code ?? -1})`);
+      pushTrainLog(task, errMsg(`[TrainBench] 训练失败 (exit ${code ?? -1})`, `[TrainBench] Training failed (exit ${code ?? -1})`));
     }
     /* On terminal state, appends the produced checkpoint list to the lineage (used for resume) */
     writeTrainLineage(task);
@@ -2281,7 +2296,7 @@ function writeScriptMeta(task: ScriptTask): void {
     ...(task.conv ? { conv: task.conv } : {}),
     ...(task.modelId ? { modelId: task.modelId } : {}),
     ...(task.researchId ? { researchId: task.researchId } : {}),
-    ...(task.saved ? { saved: true } : {}),
+    ...(task.saved !== undefined ? { saved: task.saved } : {}),
     ...(task.purpose ? { purpose: task.purpose } : {}),
     ...(task.pid ? { pid: task.pid } : {}),
     wakeDelivered: scriptWakeDelivered.get(task.id) ?? false,
@@ -2511,7 +2526,7 @@ function isIdlePrewarm(s: WorkflowSession): boolean {
 function releasePrewarm(s: WorkflowSession, reason: string): void {
   sendSessionCommand(s, { op: 'release' });
   s.state = 'released';
-  handleSessionLine(s, `[TrainBench] 预热会话 ${s.id} ${reason}，已释放`);
+  handleSessionLine(s, errMsg(`[TrainBench] 预热会话 ${s.id} ${reason}，已释放`, `[TrainBench] Prewarm session ${s.id} ${reason}; released`));
 }
 
 /* Auto-yield: if a requested GPU hosts a prewarmed session that never ran, release it instead of returning 409 - prewarm only saves a cold start and must not block a real job on the same GPU. After release it no longer counts as occupied (workflowSessionAlive is false), so the conflict check below passes. */
@@ -2519,7 +2534,7 @@ function releaseIdlePrewarmsOn(gpus: number[]): void {
   for (const s of workflowSessions.values()) {
     if (!isIdlePrewarm(s)) continue;
     if (!declaredCards(s.resource)?.some((g) => gpus.includes(g))) continue;
-    releasePrewarm(s, `声明的卡被其他作业申请（卡 ${gpus.join('、')}）`);
+    releasePrewarm(s, errMsg(`声明的卡被其他作业申请（卡 ${gpus.join('、')}）`, `declared cards taken by another job (cards ${gpus.join(', ')})`));
   }
 }
 
@@ -2578,7 +2593,7 @@ function recordHistory(kind: HistoryEntry['kind'], snapshot: Record<string, unkn
     })();
     /* Remove the old entry with the same task id and type first: the stop path (DELETE) and the exit callback each record once */
     const deduped = entries.filter((e) => !(e.kind === kind && e.snapshot.id === snapshot.id));
-    deduped.unshift({ kind, endedAt: new Date().toISOString().slice(0, 19).replace('T', ' '), snapshot });
+    deduped.unshift({ kind, endedAt: localStamp(), snapshot });
     const capped = deduped.slice(0, HISTORY_CAP);
     const tmp = `${historyFile()}.tmp`;
     writeFileSync(tmp, JSON.stringify(capped));
@@ -2588,11 +2603,32 @@ function recordHistory(kind: HistoryEntry['kind'], snapshot: Record<string, unkn
   }
 }
 
-/* Saved-flag toggle (script panel checkbox on the research detail page): write meta and the history snapshot together - restart recovery of final-state tasks replays history, so changing only memory + meta would lose the saved flag on restart. */
+/** Remove one task's entry from the history index (list-record delete): read-modify-atomic-write, same shape as recordHistory. Unknown id = no-op (idempotent delete). */
+function removeHistory(kind: HistoryEntry['kind'], id: string): void {
+  try {
+    const entries: HistoryEntry[] = (() => {
+      try {
+        const raw = JSON.parse(readFileSync(historyFile(), 'utf-8')) as HistoryEntry[];
+        return Array.isArray(raw) ? raw : [];
+      } catch {
+        return [];
+      }
+    })();
+    const filtered = entries.filter((e) => !(e.kind === kind && e.snapshot.id === id));
+    if (filtered.length === entries.length) return;
+    const tmp = `${historyFile()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(filtered));
+    renameSync(tmp, historyFile());
+  } catch {
+    /* History write failure does not affect the in-memory state */
+  }
+}
+
+/* Saved-flag toggle (script panel checkbox on the research detail page, and the row delete action on the list): write meta and the history snapshot together - restart recovery of final-state tasks replays history, so changing only memory + meta would lose the saved flag on restart. saved must round-trip all three values: true = kept (TTL exempt), undefined = never touched, false = explicitly deleted by the user — the list filter distinguishes undefined from false for manual (conv-less) tasks, so a delete that only left undefined would make the row reappear. */
 function updateScriptSaved(id: string, saved: boolean): void {
   const task = scriptTasks.get(id);
   if (!task) return;
-  task.saved = saved || undefined;
+  task.saved = saved;
   writeScriptMeta(task);
   try {
     const entries: HistoryEntry[] = (() => {
@@ -2605,7 +2641,7 @@ function updateScriptSaved(id: string, saved: boolean): void {
     })();
     const hit = entries.find((e) => e.kind === 'script' && e.snapshot.id === id);
     if (!hit) return;
-    hit.snapshot = { ...hit.snapshot, saved: saved || undefined };
+    hit.snapshot = { ...hit.snapshot, saved };
     /* JSON.stringify drops undefined keys = removal from the snapshot; atomic write same as recordHistory */
     const tmp = `${historyFile()}.tmp`;
     writeFileSync(tmp, JSON.stringify(entries));
@@ -2615,7 +2651,7 @@ function updateScriptSaved(id: string, saved: boolean): void {
   }
 }
 
-/* TTL cleanup of unsaved script entries (saved = exempt): script tasks still unsaved SCRIPT_TTL_DAYS after their final state are deleted together with their task directory (output.log and other run leftovers) and the workspace source file - one-off glue scripts are not worth keeping forever. Source files are judged per script path (one path may be referenced by several tasks; reruns create new tasks): delete only when every referencing task has expired unsaved and nothing references it anymore (neither retained history entries nor in-memory live tasks such as adopted running tasks that are not in history). The same guards as POST /api/scripts apply (confineWorkspace + physical path checks), so only real files inside the workspace can be removed. Saved tasks and their scripts are kept forever; running entries are exempt (the TTL refreshes when the final state is re-registered after adoption); non-savable forms such as sh expire naturally. endedAt comes from toISOString() (UTC); parsing appends 'Z'. Missing fields or parse failures are conservatively skipped. */
+/* TTL cleanup of unsaved script entries (saved = exempt): script tasks still unsaved SCRIPT_TTL_DAYS after their final state are deleted together with their task directory (output.log and other run leftovers) and the workspace source file - one-off glue scripts are not worth keeping forever. Source files are judged per script path (one path may be referenced by several tasks; reruns create new tasks): delete only when every referencing task has expired unsaved and nothing references it anymore (neither retained history entries nor in-memory live tasks such as adopted running tasks that are not in history). The same guards as POST /api/scripts apply (confineWorkspace + physical path checks), so only real files inside the workspace can be removed. Saved tasks and their scripts are kept forever; running entries are exempt (the TTL refreshes when the final state is re-registered after adoption); non-savable forms such as sh expire naturally. endedAt comes from localStamp() (machine-local naive); parsing without a suffix interprets it in the same timezone. Missing fields or parse failures are conservatively skipped. */
 const SCRIPT_TTL_DAYS = 7;
 const SCRIPT_TTL_MS = SCRIPT_TTL_DAYS * 24 * 60 * 60 * 1000;
 
@@ -2639,7 +2675,8 @@ function pruneScriptHistory(): void {
       if (script) keptScripts.add(script);
       return true;
     }
-    const ended = Date.parse(`${String(e.endedAt ?? '').replace(' ', 'T')}Z`);
+    /* No 'Z': endedAt is a machine-local naive stamp (localStamp); suffixing would shift it 8h */
+    const ended = Date.parse(String(e.endedAt ?? '').replace(' ', 'T'));
     if (!Number.isFinite(ended) || ended > cutoff) {
       if (script) keptScripts.add(script);
       return true;
@@ -2909,7 +2946,7 @@ function runScriptTask(task: ScriptTask, abs: string): void {
   /* Second write adds pid (spawn had not returned at the directory-creating first write): adoption liveness checks and the wakeup pin column both depend on it */
   writeScriptMeta(task);
   pushScriptLog(task, `$ ${[cmd, ...interpreterArgs.filter((a) => a !== abs)].join(' ')} ${task.script}${task.args.length ? ` ${task.args.join(' ')}` : ''}`);
-  proc.on('error', (e) => pushScriptLog(task, `[TrainBench] script spawn 失败: ${e}`));
+  proc.on('error', (e) => pushScriptLog(task, errMsg(`[TrainBench] script spawn 失败: ${e}`, `[TrainBench] script spawn failed: ${e}`)));
   proc.on('exit', (code) => {
     task.proc = undefined;
     /* An exit triggered by stop (SIGTERM) is not a failure */
@@ -2921,10 +2958,10 @@ function runScriptTask(task: ScriptTask, abs: string): void {
     }
     if (code === 0) {
       task.status = 'done';
-      pushScriptLog(task, '[TrainBench] 脚本执行完成');
+      pushScriptLog(task, errMsg('[TrainBench] 脚本执行完成', '[TrainBench] Script completed'));
     } else {
       task.status = 'failed';
-      pushScriptLog(task, `[TrainBench] 脚本失败 (exit ${code ?? -1})`);
+      pushScriptLog(task, errMsg(`[TrainBench] 脚本失败 (exit ${code ?? -1})`, `[TrainBench] Script failed (exit ${code ?? -1})`));
     }
     /* Persist the exit code before pushing the wakeup: if a crash happens between the two steps, adoption re-pushes (wakeDelivered is still false) */
     try {
@@ -3001,12 +3038,12 @@ function adoptOrphanScriptTasks(): void {
       ...(typeof meta.conv === 'string' && meta.conv ? { conv: meta.conv } : {}),
       ...(typeof meta.modelId === 'string' && meta.modelId ? { modelId: meta.modelId } : {}),
       ...(typeof meta.researchId === 'string' && meta.researchId ? { researchId: meta.researchId } : {}),
-      ...(meta.saved === true ? { saved: true } : {}),
+      ...(meta.saved !== undefined ? { saved: meta.saved } : {}),
       ...(typeof meta.purpose === 'string' && meta.purpose ? { purpose: meta.purpose } : {}),
       ...(typeof meta.pid === 'number' ? { pid: meta.pid } : {}),
     };
     if (status === 'running' && alive) {
-      const adopted = '[TrainBench] 脚本在 TrainBench 重启后仍在运行，已重新纳入管理';
+      const adopted = errMsg('[TrainBench] 脚本在 TrainBench 重启后仍在运行，已重新纳入管理', '[TrainBench] Script still running after the TrainBench restart; re-adopted');
       task.log.unshift(adopted);
       /* The hint line is also appended to the file: GET log reads the file (script output is written by the OS), so memory-only would be invisible */
       try {
@@ -3253,7 +3290,7 @@ function scriptSaveReminder(sessionId: string): string {
 }
 
 function researchNow(): string {
-  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+  return localStamp();
 }
 
 function pushResearchEvent(id: string, kind: string, text: string): Promise<void> {
@@ -3884,7 +3921,10 @@ async function adoptOrphanTrainTasks(): Promise<void> {
     if (apiKey) params.server_api_key = apiKey;
     const log = [
       ...readTaskLogTail(dirname(outputDir)),
-      '[TrainBench] 训练进程在 TrainBench 重启后仍在运行，已重新纳入管理（参数从其命令行还原）',
+      errMsg(
+        '[TrainBench] 训练进程在 TrainBench 重启后仍在运行，已重新纳入管理（参数从其命令行还原）',
+        '[TrainBench] Training process still running after the TrainBench restart; re-adopted (args restored from its command line)',
+      ),
     ];
     const task: TrainTask = {
       id,
@@ -3940,10 +3980,10 @@ function adoptTrainTick(): void {
     invalidateRemoteLoras();
     if (exitCode === 0) {
       task.status = 'done';
-      pushTrainLog(task, '[TrainBench] 训练完成');
+      pushTrainLog(task, errMsg('[TrainBench] 训练完成', '[TrainBench] Training completed'));
     } else {
       task.status = 'failed';
-      pushTrainLog(task, `[TrainBench] 训练失败 (exit ${exitCode !== undefined ? exitCode : '未知（TrainBench 重启期间退出）'})`);
+      pushTrainLog(task, errMsg(`[TrainBench] 训练失败 (exit ${exitCode !== undefined ? exitCode : '未知（TrainBench 重启期间退出）'})`, `[TrainBench] Training failed (exit ${exitCode !== undefined ? exitCode : 'unknown - exited during the TrainBench restart'})`));
     }
     writeTrainLineage(task);
   }
@@ -4174,7 +4214,12 @@ async function adoptOrphanDeploys(): Promise<void> {
       port,
       status: 'running',
       startedAt: 'TrainBench 重启前',
-      log: ['[TrainBench] 部署进程在 TrainBench 重启后仍在运行，已重新纳入管理（参数从其命令行还原）'],
+      log: [
+        errMsg(
+          '[TrainBench] 部署进程在 TrainBench 重启后仍在运行，已重新纳入管理（参数从其命令行还原）',
+          '[TrainBench] Deploy process still running after the TrainBench restart; re-adopted (args restored from its command line)',
+        ),
+      ],
       registered: true,
       ...(adapters.length ? { adapters } : {}),
       ...(found ? { pid: found.pid } : {}),
@@ -4862,7 +4907,7 @@ function swiftApiPlugin(): Plugin {
               engine,
               port,
               status: 'starting',
-              startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+              startedAt: localStamp(),
               log: [],
               registered: false,
               ...(gpus?.length ? { gpus } : {}),
@@ -4929,7 +4974,7 @@ function swiftApiPlugin(): Plugin {
             proc.stderr?.on('data', onChunk);
             /* A spawn failure (e.g. a stale interpreter path) emits only error + close, not exit - the other four executors have this; without it on deploy the error becomes an uncaught exception that crashes the dev server and kills supervision of all running tasks with it. */
             proc.on('error', (e) => {
-              pushLog(task, `[TrainBench] deploy spawn 失败: ${e}`);
+              pushLog(task, errMsg(`[TrainBench] deploy spawn 失败: ${e}`, `[TrainBench] deploy spawn failed: ${e}`));
               task.status = 'failed';
               const { proc: _p, log: _l, ...snap } = task;
               recordHistory('deploy', snap as Record<string, unknown>);
@@ -5140,7 +5185,7 @@ function swiftApiPlugin(): Plugin {
               items,
               current: 0,
               status: 'starting',
-              startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+              startedAt: localStamp(),
               log: [],
               outputDir: join(dir, 'output'),
               resultJsonl: join(dir, 'results.jsonl'),
@@ -5209,7 +5254,7 @@ function swiftApiPlugin(): Plugin {
             if (task.status === 'starting' || task.status === 'running') {
               task.status = 'stopped';
               task.proc?.kill('SIGTERM');
-              pushEvalLog(task, '[TrainBench] 用户停止评测');
+              pushEvalLog(task, errMsg('[TrainBench] 用户停止评测', '[TrainBench] Eval stopped by user'));
             }
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ ok: true }));
@@ -5331,7 +5376,7 @@ function swiftApiPlugin(): Plugin {
               ...(extraArgs ? { extraArgs } : {}),
               outputDir: join(swiftHome(), 'export', id, 'output'),
               status: 'running',
-              startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+              startedAt: localStamp(),
               log: [],
             };
             exportTasks.set(id, task);
@@ -5371,7 +5416,7 @@ function swiftApiPlugin(): Plugin {
             if (task.status === 'running') {
               task.status = 'stopped';
               task.proc?.kill('SIGTERM');
-              pushExportLog(task, '[TrainBench] 用户停止导出');
+              pushExportLog(task, errMsg('[TrainBench] 用户停止导出', '[TrainBench] Export stopped by user'));
             }
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ ok: true }));
@@ -5638,7 +5683,7 @@ function swiftApiPlugin(): Plugin {
         for (const s of workflowSessions.values()) {
           if (!isIdlePrewarm(s)) continue;
           if (now - s.createdAtMs < WORKFLOW_PREWARM_IDLE_MS) continue;
-          releasePrewarm(s, `空闲超过 ${Math.round(WORKFLOW_PREWARM_IDLE_MS / 60000)} 分钟未运行`);
+          releasePrewarm(s, errMsg(`空闲超过 ${Math.round(WORKFLOW_PREWARM_IDLE_MS / 60000)} 分钟未运行`, `idle for over ${Math.round(WORKFLOW_PREWARM_IDLE_MS / 60000)} minutes without a run`));
         }
       }, WORKFLOW_REAP_INTERVAL_MS);
       server.httpServer?.on('close', () => clearInterval(workflowReapTimer));
@@ -5660,7 +5705,7 @@ function swiftApiPlugin(): Plugin {
         writeFileSync(join(dir, 'graph.json'), JSON.stringify(graph, null, 2), 'utf-8');
         const session: WorkflowSession = {
           id, key, dir, state: 'idle',
-          startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+          startedAt: localStamp(),
           createdAtMs: Date.now(),
           log: [], events: [], nodesDone: [], nodesRunning: [], nodesFailed: [],
           activeNodes: [], activeEdges: [], usedEdges: [], seq: 0,
@@ -5698,11 +5743,11 @@ function swiftApiPlugin(): Plugin {
         }
         proc.stdin?.on('error', (error) => {
           session.state = 'lost';
-          handleSessionLine(session, `[TrainBench] 会话命令管道异常：${error.message}`);
+          handleSessionLine(session, errMsg(`[TrainBench] 会话命令管道异常：${error.message}`, `[TrainBench] Session command pipe error: ${error.message}`));
         });
         proc.on('error', (error) => {
           session.state = 'lost';
-          handleSessionLine(session, `[TrainBench] 会话进程异常：${error.message}`);
+          handleSessionLine(session, errMsg(`[TrainBench] 会话进程异常：${error.message}`, `[TrainBench] Session process error: ${error.message}`));
         });
         // close fires after stdout/stderr drain, so a trailing run_end is not overwritten by the exit event.
         proc.on('close', (code) => {
@@ -6545,7 +6590,10 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
                 invalidateRemoteLoras();
                 pushTrainLog(
                   task,
-                  `[TrainBench] 远端清理旧 checkpoint：保留最新 ${keep} 个，删除 ${victims.map((v) => v.name).join('、') || '（无）'}`,
+                  errMsg(
+                    `[TrainBench] 远端清理旧 checkpoint：保留最新 ${keep} 个，删除 ${victims.map((v) => v.name).join('、') || '（无）'}`,
+                    `[TrainBench] Remote pruned old checkpoints: kept the latest ${keep}, deleted ${victims.map((v) => v.name).join(', ') || '(none)'}`,
+                  ),
                 );
                 res.setHeader('Content-Type', 'application/json');
                 res.end(
@@ -6573,7 +6621,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               return;
             }
             writeTrainLineage(task);
-            pushTrainLog(task, `[TrainBench] 清理旧 checkpoint：保留最新 ${keep} 个，删除 ${victims.map((v) => v.name).join('、')}`);
+            pushTrainLog(task, errMsg(`[TrainBench] 清理旧 checkpoint：保留最新 ${keep} 个，删除 ${victims.map((v) => v.name).join('、')}`, `[TrainBench] Pruned old checkpoints: kept the latest ${keep}, deleted ${victims.map((v) => v.name).join(', ')}`));
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ pruned: victims.map((v) => v.name), kept: ckpts.slice(0, keep).map((c) => c.name) }));
             return;
@@ -6752,7 +6800,7 @@ if (req.method === 'POST' && !seg0) {
                 /* args is the on-disk file itself — the first log line echoes python <file>, same source as the display */
                 args: [codeFile],
                 status: 'running',
-                startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+                startedAt: localStamp(),
                 log: [],
                 metrics: [],
               };
@@ -6901,7 +6949,7 @@ if (req.method === 'POST' && !seg0) {
               ...base,
               args: buildTrainArgs(base),
               status: 'running',
-              startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+              startedAt: localStamp(),
               log: [],
               metrics: [],
             };
@@ -6940,6 +6988,25 @@ if (req.method === 'POST' && !seg0) {
             return;
           }
           if (req.method === 'DELETE' && seg0) {
+            /* purge=1: really remove the record — task table entry + history index entry (the list page delete button; plain DELETE stays the stop operation, and the AI delete_task tool keeps its stop synonym semantics on purpose). Idempotent on unknown ids; refused while running/starting (a live process must be stopped first, otherwise the record would outlive its supervision). The run directory (output.log, metrics.jsonl and the checkpoints under it) is deliberately kept: deleting the record is not deleting the artifacts — checkpoints are training products worth gigabytes; disk cleanup goes through prune_checkpoints. */
+            if (new URL(req.url, 'http://local').searchParams.get('purge') === '1') {
+              const task = trainTasks.get(seg0);
+              if (task && !taskOwnedBy(req, task.owner)) {
+                res.statusCode = 404;
+                res.end(JSON.stringify({ error: 'unknown train task' }));
+                return;
+              }
+              if (task && (task.status === 'running' || task.status === 'starting')) {
+                res.statusCode = 409;
+                res.end(JSON.stringify({ error: errMsg('任务仍在运行，请先停止再删除记录', 'Task is still running - stop it before deleting the record') }));
+                return;
+              }
+              if (task) trainTasks.delete(seg0);
+              removeHistory('train', seg0);
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ ok: true }));
+              return;
+            }
             const task = trainTasks.get(seg0);
             /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
             if (task && !taskOwnedBy(req, task.owner)) {
@@ -6964,23 +7031,29 @@ if (req.method === 'POST' && !seg0) {
                   /* Process already gone: finalize directly */
                 }
               }
-              pushTrainLog(task, '[TrainBench] 用户停止训练');
+              pushTrainLog(task, errMsg('[TrainBench] 用户停止训练', '[TrainBench] Training stopped by user'));
               /* Remote form: killing the local driver only stops the request source — the server-side training (adapter slot / queued task) is still alive and must be released explicitly. Forward stop_training (token auth + run id; no driver session needed); failures are logged loudly (invariant: stop must not pretend completion — when the server is unreachable it must be visible in the log). Once the driver is killed the session heartbeat stops; the server's expiry reclamation is the fallback when this channel is unavailable. */
               if (task.params.mode === 'remote') {
                 const endpoint = effectiveRemoteEndpoint(task);
                 if (endpoint && task.remoteRunId) {
                   try {
                     await serverStopTraining(endpoint, task.model, task.remoteRunId);
-                    pushTrainLog(task, `[TrainBench] server 侧训练已释放：run=${task.remoteRunId}`);
+                    pushTrainLog(task, errMsg(`[TrainBench] server 侧训练已释放：run=${task.remoteRunId}`, `[TrainBench] server-side run released: run=${task.remoteRunId}`));
                   } catch (e) {
-                    pushTrainLog(task, `[TrainBench] server 侧训练释放失败（将依赖会话过期回收）: ${String(e)}`);
+                    pushTrainLog(task, errMsg(`[TrainBench] server 侧训练释放失败 （将依赖会话过期回收）: ${String(e)}`, `[TrainBench] server-side release failed (the session expiry will reclaim it): ${String(e)}`));
                   }
                 } else {
                   pushTrainLog(
                     task,
                     endpoint
-                      ? '[TrainBench] server 侧训练未释放：run id 尚未回显（训练还在启动期），将依赖会话过期回收'
-                      : '[TrainBench] server 侧训练未释放：未配置 server 端点，将依赖会话过期回收',
+                      ? errMsg(
+                          '[TrainBench] server 侧训练未释放：run id 尚未回显（训练还在启动期），将依赖会话过期回收',
+                          '[TrainBench] server-side run not released: run id not echoed back yet (still starting); the session expiry will reclaim it',
+                        )
+                      : errMsg(
+                          '[TrainBench] server 侧训练未释放：未配置 server 端点，将依赖会话过期回收',
+                          '[TrainBench] server-side run not released: no server endpoint configured; the session expiry will reclaim it',
+                        ),
                   );
                 }
               }
@@ -7139,7 +7212,7 @@ if (req.method === 'POST' && !seg0) {
               script: displayScript,
               args,
               status: 'running',
-              startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+              startedAt: localStamp(),
               log: [],
               ...(name ? { name } : {}),
               ...(conv ? { conv } : {}),
@@ -7199,7 +7272,7 @@ if (req.method === 'POST' && !seg0) {
             if (task.status === 'running') {
               task.status = 'stopped';
               task.proc?.kill('SIGTERM');
-              pushScriptLog(task, '[TrainBench] 用户停止脚本');
+              pushScriptLog(task, errMsg('[TrainBench] 用户停止脚本', '[TrainBench] Script stopped by user'));
               writeScriptMeta(task);
             }
             res.setHeader('Content-Type', 'application/json');

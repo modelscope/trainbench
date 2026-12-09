@@ -56,11 +56,12 @@ function nearestPoint(points: Array<{ x: number; y: number }>, x: number) {
   return best;
 }
 
-/** Wall-clock span between two 'YYYY-MM-DD HH:mm:ss' stamps (UTC, the format the task runner writes) */
+/** Wall-clock span between two 'YYYY-MM-DD HH:mm:ss' stamps (machine-local, the format the task runner writes) */
 function durationOf(startedAt?: string, updatedAt?: string): string | null {
   if (!startedAt || !updatedAt) return null;
-  const from = Date.parse(`${startedAt.replace(' ', 'T')}Z`);
-  const to = Date.parse(`${updatedAt.replace(' ', 'T')}Z`);
+  /* No 'Z' suffix: stamps are local naive strings since the UTC->local unification; suffixing would shift them 8h */
+  const from = Date.parse(startedAt.replace(' ', 'T'));
+  const to = Date.parse(updatedAt.replace(' ', 'T'));
   if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) return null;
   const minutes = Math.round((to - from) / 60000);
   return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;

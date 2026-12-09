@@ -367,7 +367,7 @@ export function workspaceTools(conv?: string, modelId?: string): AgentTool[] {
             if (task) {
               const mins = Math.max(
                 1,
-                Math.round((Date.now() - new Date(`${task.startedAt.replace(' ', 'T')}Z`).getTime()) / 60_000),
+                Math.round((Date.now() - new Date(task.startedAt.replace(' ', 'T')).getTime()) / 60_000),
               );
               head =
                 task.status === 'running'

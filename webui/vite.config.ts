@@ -1956,8 +1956,6 @@ function isTwinkleEndpoint(baseUrl: string): boolean {
   return roots.some((root) => base === root || base.startsWith(`${root}/api/v1`));
 }
 
-}
-
 /** OpenAI-compatible base of a twinkle-server gateway: --eval_url is handed to an OpenAI client verbatim, and the gateway serves chat/completions under its /api/v1 route prefix (the swift remote-training client appends that prefix itself). The bare gateway root therefore gets the prefix here; an address that already carries /v1 or /api/v1 is used as is. */
 function twinkleOpenAiBase(baseUrl: string): string {
   const base = baseUrl.replace(/\/+$/, '');

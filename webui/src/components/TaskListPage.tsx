@@ -226,11 +226,15 @@ export function TaskListPage({
                 <TooltipContent>{tr('task.refresh')}</TooltipContent>
               </Tooltip>
             )}
-            {options.showCompare && compareIds.length >= 2 && (
+            {options.showCompare && compareIds.length >= 1 && (
               <Button
                 variant="outline"
                 className="h-9 gap-1.5"
-                onClick={() => navigate(`${module.path}/compare?ids=${compareIds.join(',')}`)}
+                onClick={() => {
+                  /* One tick keeps the entry visible (a bare >=2 gate gave zero feedback) but compares need two: nudge instead of navigating */
+                  if (compareIds.length < 2) { toast.info(tr('task.compareNeedMore')); return; }
+                  navigate(`${module.path}/compare?ids=${compareIds.join(',')}`);
+                }}
               >
                 <GitCompareArrows size={15} />
                 {tr('task.compareSelected', { n: compareIds.length })}

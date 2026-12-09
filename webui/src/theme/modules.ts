@@ -89,9 +89,9 @@ export const MODULE_ORDER: ModuleKey[] = ['chat', 'train', 'eval', 'export', 'de
 
 /* Order of the sidebar navigation: chat is the main entry and sits separately on top (hardcoded in Sidebar, not listed here); the remaining items form one ungrouped column. Historically they were split into three groups by workflow semantics (train / delivery / resources). The group headings were removed, and the three nested segments remain only to preserve where the order came from and to leave room for restoring grouping later. Independent of MODULE_ORDER: this table governs layout, MODULE_ORDER serves path lookup. */
 export const NAV_GROUPS: ModuleKey[][] = [
-  ['train', 'workflow'],
-  ['eval', 'export', 'deploy'],
-  ['research', 'scripts', 'plugins'],
+  ['train', 'workflow', 'research'],
+  ['export', 'deploy', 'eval'],
+  ['scripts', 'plugins'],
 ];
 
 export const CONFIGURE_MODULES: ReadonlySet<ModuleKey> = new Set(['train', 'workflow', 'deploy', 'eval', 'export']);

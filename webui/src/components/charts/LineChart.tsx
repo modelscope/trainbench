@@ -38,7 +38,8 @@ export function LineChart({
 }) {
   const W = 720;
   const H = height;
-  const pad = { top: 16, right: 16, bottom: 28, left: 48 };
+  /* bottom fits two rows below the axis: tick numbers (+18) and the axis title (H-6) on separate lines - 28 squeezed them into a 6px baseline gap, and in integer mode the rightmost tick sits at the canvas edge right over the title */
+  const pad = { top: 16, right: 16, bottom: 40, left: 48 };
   /** The gradient id must come from useId, not the color. With var(--chart-1) a color-derived id becomes grad-var(--chart-1) and url(#...) resolves to nothing - a failed SVG fill reference falls back to black, filling the whole chart black. tsc and build cannot catch this. */
   const gradId = `chart-grad-${useId().replace(/:/g, '')}`;
 
@@ -217,7 +218,7 @@ export function LineChart({
             {yLabel}
           </text>
         )}
-        <text x={W - pad.right} y={H - 4} textAnchor="end" fontSize={11} fill={neutral.textTertiary}>
+        <text x={W - pad.right} y={H - 6} textAnchor="end" fontSize={11} fill={neutral.textTertiary}>
           {xLabel}
         </text>
       </svg>

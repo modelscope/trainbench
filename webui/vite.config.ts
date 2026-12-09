@@ -1192,9 +1192,14 @@ function adapterServedNames(adapters: string[]): string[] {
   });
 }
 
-/** Model ids this deployment serves: the base served name plus one per named adapter (v5 routes a request to an adapter by its name, so base and adapter are comparable on one endpoint). merge_lora bakes the adapter into the weights, leaving no adapter name routable. */
+/** The name requests use for the base weights, mirroring the spawn side: with adapter routing ms-swift names the base after the model basename and keeps the served name on the adapter key, so both stay routable. */
+function publicModelName(task: DeployTask): string {
+  return task.adapters?.length && !task.mergeLora ? task.model.split('/').filter(Boolean).pop()! : task.servedName;
+}
+
+/** Model ids this deployment serves: the base entry plus one per named adapter (v5 routes a request to an adapter by its name, so base and adapter are comparable on one endpoint). merge_lora bakes the adapter into the weights, leaving no adapter name routable. */
 function deployedModelIds(task: DeployTask): string[] {
-  const ids = [task.servedName];
+  const ids = [publicModelName(task)];
   if (task.mergeLora) return ids;
   for (const name of adapterServedNames(task.adapters ?? [])) {
     if (!ids.includes(name)) ids.push(name);

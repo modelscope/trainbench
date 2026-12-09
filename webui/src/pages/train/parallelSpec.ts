@@ -81,7 +81,7 @@ export interface PlannerGroup {
   label: MessageKey;
   /** Source description (i18n key + interpolation vars; t() at the render site) */
   detail?: { key: MessageKey; vars?: Record<string, string | number> };
-  /** Number of groups sharing the spec (mopd spread = K, orm model count = N; otherwise 1) */
+  /** Number of groups sharing the spec (teacher count = K, orm model count = N; otherwise 1) */
   count: number;
   /** Cards per group (total card count for vllm groups) */
   cards: number;
@@ -89,6 +89,8 @@ export interface PlannerGroup {
   kind: GroupKind;
   /** Flag name for the mesh shape (without the -- prefix) */
   flag?: string;
+  /** Editable rank dimensions for restricted meshes such as sampler teachers (tp/dp only). */
+  dims?: ReadonlyArray<keyof SpecDims>;
   /** Topology-view group color */
   color: string;
 }
@@ -108,7 +110,7 @@ export interface DeriveGroupsInput {
   rlType?: string;
   tuner: 'lora' | 'full' | 'trainable_tokens';
   params: Record<string, string | number | boolean>;
-  /** Policy model id: when teacher = student + adapter family, the CLI derivation clears teacher (self-distillation reuses the policy actor, no group; aligned with _teacher_use_disable_adapter); by default this check is skipped */
+  /** Policy model id: a single teacher equal to the policy without teacher adapters is the dynamic self-teacher and creates no group. */
   model?: string;
   /** Card pool for sft/pt (= training group card count) */
   nproc: number;
@@ -170,26 +172,28 @@ export function deriveGroups(input: DeriveGroupsInput): PlannerGroup[] {
       groups.push({ key: 'ref', label: 'planner.groupRef', detail: { key: 'planner.groupRefDetail' }, count: 1, cards: takeCards(), kind: 'mesh', flag: 'ref_parallel_spec', color: GROUP_COLORS.ref });
     }
   }
-  /* Teacher group (aligned with distill_group_requests and grpo's RLSD/SDAR teacher): when teacher = student itself + adapter family, the CLI derivation clears teacher (self-distillation reuses the policy actor) and no group is created; mopd uses the auxiliary_placement parameter to decide spread (K groups, one segment each) or pack (default, 1 group); gkd/opsd/grpo exactly 1 group (CLI single_teacher_id is exactly one). teacher_model enters via the form (gkd/mopd fields) or the extra-args whitelist. */
+  /* Teacher groups mirror teacher_group_requests: model teachers reuse the training mesh; sampler teachers get an independent tp/dp mesh. A single teacher equal to the policy without teacher adapters is resolved as dynamic self-teacher and creates no group. */
   const teacherList = typeof params.teacher_model === 'string' && params.teacher_model.trim()
     ? params.teacher_model.trim().split(/\s+/).filter(Boolean)
     : [];
+  const teacherAdapters = params.teacher_adapters;
+  const hasTeacherAdapters = typeof teacherAdapters === 'string' && Boolean(teacherAdapters.trim());
   const selfDistill = teacherList.length === 1 && input.model !== undefined
-    && teacherList[0] === input.model.trim() && tuner !== 'full';
-  const teacherCount = teacherList.length > 0 && !selfDistill
-    ? (rlType === 'mopd' ? teacherList.length : 1)
-    : 0;
-  const spread = rlType === 'mopd'
-    && String(params.auxiliary_placement ?? '').trim().toLowerCase() === 'spread';
+    && teacherList[0] === input.model.trim() && !hasTeacherAdapters;
+  const teacherCount = teacherList.length > 0 && !selfDistill ? teacherList.length : 0;
   if (teacherCount > 0) {
+    const samplerTeacher = params.teacher_backend !== 'model';
     groups.push({
-      key: 'teacher', label: 'planner.groupTeacher',
-      detail: rlType === 'mopd'
-        ? { key: spread ? 'planner.teacherSpread' : 'planner.teacherPack', vars: { count: teacherCount } }
-        : { key: 'planner.teacherSingle' },
-      count: spread ? teacherCount : 1, cards: takeCards(), kind: 'mesh', flag: 'teacher_parallel_spec', color: GROUP_COLORS.teacher,
+      key: samplerTeacher ? 'sampler_teacher' : 'teacher', label: 'planner.groupTeacher',
+      detail: teacherCount === 1
+        ? { key: 'planner.teacherSingle' }
+        : { key: 'planner.teacherMulti', vars: { count: teacherCount } },
+      count: teacherCount, cards: takeCards(), kind: 'mesh',
+      flag: samplerTeacher ? 'teacher_sampler_parallel_spec' : 'teacher_model_parallel_spec',
+      ...(samplerTeacher ? { dims: ['dp', 'tp'] as const } : {}),
+      color: GROUP_COLORS.teacher,
     });
-    if (spread) seg += teacherCount - 1; /* Each of spread's K segments takes one (first segment already taken) */
+    if (teacherCount > 1) seg += teacherCount - 1;
   }
   /* Reward channels: one group per orm model id (shared orm_parallel_spec); a single prm group. Only grpo/ppo consume the prm channel (rft_group_requests has no prm and the CLI rejects it fail-loud). */
   const ormModels = modelIdCount(params.orm, ormRules);

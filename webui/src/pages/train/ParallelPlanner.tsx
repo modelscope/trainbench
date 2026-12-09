@@ -370,8 +370,10 @@ export function ParallelPlanner({
                 const flagText = g.kind === 'vllm'
                   ? `--vllm_data_parallel_size ${draft.vllmDims.dp}${draft.vllmDims.tp > 1 ? ` · --vllm_tensor_parallel_size ${draft.vllmDims.tp}` : ''}${draft.vllmDims.pp > 1 ? ` · --vllm_pipeline_parallel_size ${draft.vllmDims.pp}` : ''}`
                   : `--${g.flag} ${specToString(spec) ?? t('planner.specFlagDefault')}`;
-                /* transformers renders only available dims; megatron the full set minus ul - ulysses is transformers-only (device_mesh marks it transformers only) and a dead dim under megatron */
-                const dims = DIM_TABLE.filter((d) => (backend === 'megatron' ? d.key !== 'ul' : d.tf));
+                /* transformers renders only available dims; megatron the full set minus ul - ulysses is transformers-only (device_mesh marks it transformers only) and a dead dim under megatron. Restricted meshes such as sampler teachers further narrow this to tp/dp. */
+                const dims = DIM_TABLE.filter((d) => g.dims
+                  ? g.dims.includes(d.key)
+                  : (backend === 'megatron' ? d.key !== 'ul' : d.tf));
                 /* Derived card count over-budget warning: this group's usage + other groups' usage > card pool */
                 const overPool = g.cards * Math.max(1, g.count) + othersCards(g) > pool;
                 return (

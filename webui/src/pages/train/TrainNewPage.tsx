@@ -29,7 +29,8 @@ import { pushRecent } from '@/store/recent';
 import { prefillIntro, usePrefill } from '@/store/prefill';
 import {
   ALL_PARAMS, COMMON_TARGET_MODULES, EXPO_SERVER_URL, LORA_PARAMS, ONLINE_RL_PARAMS, ONLINE_RL_TYPES,
-  RL_PARAM_UNION, RL_PARAMS, RL_TYPE_OPTIONS, SCOPED_PARAM_KEYS, TASK_TYPE_DESC, TRAIN_PARAMS, datasetFits, paramDefault, paramFieldsFor,
+  RL_PARAM_UNION, RL_PARAMS, RL_TYPE_OPTIONS, SCOPED_PARAM_KEYS, TASK_TYPE_DESC, TRAIN_PARAMS, datasetFits, hasGrpoLearningSignal,
+  paramDefault, paramFieldsFor, withRlDefaults,
   type ParamField, type TaskType, type Tuner,
 } from '@/config/trainForm';
 import { useT } from '@/i18n';
@@ -53,12 +54,10 @@ const WATCH_METRICS: Record<string, string[]> = {
   ppo: ['loss', 'grad_norm', 'lr', 'value_loss', 'value_grad_norm', 'train/total_reward', 'train/explained_variance', 'train/entropy', 'train/clip_ratio', 'train/clip_ratio_low', 'train/clip_ratio_high', 'train/approx_kl'],
   rft: ['loss', 'grad_norm', 'lr', 'train/total_reward'],
   gkd: ['loss', 'grad_norm', 'lr'],
-  opsd: ['loss', 'grad_norm', 'lr'],
-  mopd: ['loss', 'grad_norm', 'lr'],
 };
 
 /* Whitelist of group-planning-related keys in the extra-args ('will execute') box. Form exposure varies by algorithm (beta/ref_model only for preference, calculate_KL is pure long-tail), but values written via --flag really change the *_group_requests criteria, so group display and the segment string must share this source; otherwise the modal misses a segment and card allocation mismatches the actual run. Nothing else is merged: group planning consumes only these keys, the rest of the extra args are unrelated to grouping. */
-const PLANNER_EXTRA_KEYS = ['ref_model', 'beta', 'calculate_KL', 'teacher_model', 'auxiliary_placement', 'orm', 'prm'];
+const PLANNER_EXTRA_KEYS = ['ref_model', 'beta', 'calculate_KL', 'teacher_model', 'orm', 'prm'];
 
 /** Parse whitelisted KV pairs from extra args (--key value; omitted value = boolean flag). */
 function parseExtraKv(extraArgs: string): Record<string, string> {
@@ -361,7 +360,7 @@ export function TrainNewPage() {
       return next;
     });
 
-  /* Switching algorithm = switching parameter panel: the old algorithm's proprietary flags (e.g. mopd teacher_model) must not follow into the new command. opsd is self-distillation and dpo has no num_generations; leftover flags are either rejected by the CLI or semantically wrong. gkd/mopd share the teacher section and the preference family shares beta; those keys exist in both panels and are naturally kept when switching. */
+  /* Switching algorithm = switching parameter panel: the old algorithm's proprietary flags must not follow into the new command. dpo has no num_generations; leftover flags are either rejected by the CLI or semantically wrong. Shared keys exist in both panels and are naturally kept when switching. */
   const changeRlType = (next: string) => {
     setRlType(next);
     const nextKeys = new Set((RL_PARAMS[next] ?? []).map((f) => f.key));
@@ -462,23 +461,20 @@ export function TrainNewPage() {
     : gpuSel.mode === 'local'
       ? gpuSel.cards.length
       : (gpuSel.count ?? 0);
-  /* Online RL (the 6 algorithms whose rollout uses a separate sampler) needs actor/sampler dual-group placement; the offline family and sft/pt stay single-group: process count = whole pool */
+  /* Online RL (the 4 algorithms whose rollout uses a separate sampler) needs actor/sampler dual-group placement; the offline family and sft/pt stay single-group: process count = whole pool */
   const isOnlineRl = taskType === 'rl' && ONLINE_RL_TYPES.includes(rlType);
-  /* The distill family (gkd/opsd/mopd) and grpo's RLSD/SDAR teacher group go through teacher_parallel_spec. teacher_model enters via the form (gkd/mopd fields) or the extra-args whitelist; teacher detection shares its source with deriveGroups (selfDistill derivation + mopd spread per auxiliary_placement) */
-  const plannerExtra = parseExtraKv(extraArgs);
+  /* GKD model teachers use a training mesh; sampler teachers use an independent tp/dp inference mesh. */
+  const plannerExtra = useMemo(() => parseExtraKv(extraArgs), [extraArgs]);
   const teacherList = (() => {
     const v = params.teacher_model ?? plannerExtra.teacher_model;
     return typeof v === 'string' && v.trim() ? v.trim().split(/\s+/).filter(Boolean) : [];
   })();
-  const selfDistill = teacherList.length === 1 && teacherList[0] === model.trim() && tuner !== 'full';
-  /* The CLI's spread/pack truth is the auxiliary_placement parameter (default pack): spread gives each of K teachers a segment (segment count = teacher count), pack gives exactly 1 group (multiple segments are rejected by the CLI; placement validation follows the clamped 1); gkd/opsd have exactly 0/1 teachers (multiple are rejected by single_teacher_id) */
-  const mopdSpread = rlType === 'mopd'
-    && String(params.auxiliary_placement ?? plannerExtra.auxiliary_placement ?? '').trim().toLowerCase() === 'spread';
-  const teacherCount = isOnlineRl && teacherList.length > 0 && !selfDistill
-    ? (rlType === 'mopd' ? (mopdSpread ? teacherList.length : 1) : 1)
-    : 0;
-  /* The teacher-segment constraint only applies to the distill family: parseRlPlacement's validation model is 'all auxiliary segments are teacher segments', satisfied only by distill. grpo's auxiliary segments mix ref+teacher (RLSD/SDAR teacher is always 1 group, count from deriveGroups); passing the same constraint would mistake ref segments for teacher segments, and at k=1 the two auxiliary segments trigger errTeacherSingle (confirmed in browser). */
-  const teacherOpts: RlTeacherOpts = isOnlineRl && teacherCount > 0 && ['gkd', 'opsd', 'mopd'].includes(rlType)
+  const teacherAdapters = params.teacher_adapters ?? plannerExtra.teacher_adapters;
+  const hasTeacherAdapters = typeof teacherAdapters === 'string' && Boolean(teacherAdapters.trim());
+  const selfDistill = teacherList.length === 1 && teacherList[0] === model.trim() && !hasTeacherAdapters;
+  const teacherCount = isOnlineRl && teacherList.length > 0 && !selfDistill ? teacherList.length : 0;
+  /* The teacher-segment constraint only applies to GKD: each distinct teacher owns one auxiliary segment. grpo's auxiliary segments mix ref+teacher (RLSD/SDAR teacher is always 1 group, count from deriveGroups); passing the same constraint would mistake ref segments for teacher segments. */
+  const teacherOpts: RlTeacherOpts = isOnlineRl && teacherCount > 0 && rlType === 'gkd'
     ? { teacherCount, teacherRequired: true }
     : {};
   const rlInfo = parseRlPlacement(rlPlacement, totalGpus, teacherOpts, t);
@@ -503,9 +499,9 @@ export function TrainNewPage() {
     ormRules: ormRules.orm,
     prmRules: ormRules.prm,
   });
-  /* Under remote the parallel layout is owned entirely by the server-side deployment config (the CLI's build_dp_mesh only serves local/ray; auxiliary specs like teacher_parallel_spec are rejected fail-loud under remote). Parallel-plan flags never enter a remote command, and plan state restores as-is when switching back to local. */
+  /* Under remote the parallel layout is owned entirely by the server-side deployment config (the CLI's build_dp_mesh only serves local/ray; auxiliary specs are rejected fail-loud under remote). Parallel-plan flags never enter a remote command, and plan state restores as-is when switching back to local. */
   const planFlagMap = isRemoteMode ? {} : planFlags(plan, groups);
-  /* Physical segment count the user must fill (RlGpuPlanner alignment check): colocate = 1 training segment, disaggregated = train + sampler; auxiliary groups expand by count (spread K teachers / N orm models, one segment each) */
+  /* Physical segment count the user must fill (RlGpuPlanner alignment check): colocate = 1 training segment, disaggregated = train + sampler; auxiliary groups expand by count (K teachers / N orm models, one segment each) */
   const expectedSegments = (rlPlacement.placement === 'colocate' ? 1 : 2)
     + groups.filter((g) => g.key !== 'model' && g.key !== 'sampler').reduce((a, g) => a + g.count, 0);
   /* Backfill the default allocation when segments and group structure mismatch on first entry or after an algorithm/placement switch: training group takes the remainder, 1 card per other segment (the usual source of per-group card counts is the segment string derived from spec on modal confirm) */
@@ -527,13 +523,15 @@ export function TrainNewPage() {
   const nproc = isOnlineRl && rlInfo.valid ? rlInfo.actorCards : totalGpus;
 
   /* Parameter keys active in the current mode (paramFieldsFor shares its source with the page render conditions): params KV persists across modes (values aren't cleared when the page hides fields), so command preview and submission both drop condition keys outside the active surface. Otherwise leftover flags reach the command line and get rejected or silently lose meaning (the AI's always-full writable set makes such leftovers likelier; this final filter is its opposite-side gate). */
-  const effectiveKeys = new Set(paramFieldsFor(taskType, rlType, tuner).map((f) => f.key));
+  const activeFields = paramFieldsFor(taskType, rlType, tuner, { ...params, ...plannerExtra });
+  const effectiveKeys = new Set(activeFields.map((f) => f.key));
+  const activeRlParams = (RL_PARAMS[rlType] ?? []).filter((f) => effectiveKeys.has(f.key));
   const dropScoped = (k: string) => SCOPED_PARAM_KEYS.has(k) && !effectiveKeys.has(k);
 
   const preview = useMemo(() => {
     /* rl algorithms are carried via --rl_type (params key = flag name); sft/pt have none */
     const effectiveParams: Record<string, string | number | boolean> =
-      taskType === 'rl' ? { ...params, rl_type: rlType } : { ...params };
+      taskType === 'rl' ? { ...withRlDefaults(params, rlType, plannerExtra), rl_type: rlType } : { ...params };
     /* Session token as server credential: shown as a placeholder (real value injected on submit). Demo mode pins remote */
     if (launch === 'expo') {
       effectiveParams.mode = 'remote';
@@ -577,10 +575,10 @@ export function TrainNewPage() {
       ...flagLines.map((l) => `    ${l}`),
     ].join(' \\\n');
     return `${t('tn.cmdComment')}\n${command}`;
-  }, [model, taskType, rlType, datasets, valDatasets, tuner, plugins, nproc, params, extraArgs, gpuSel, launch, token,
+  }, [model, taskType, rlType, datasets, valDatasets, tuner, plugins, nproc, params, plannerExtra, extraArgs, gpuSel, launch, token,
     isOnlineRl, rlPlacement, planFlagMap, isRemoteMode, isRayMode, t]);
 
-  /* Submit: returns a failure reason on failure (fed back to the model by the AI assistant's submit_form so it can self-correct and retry); null = success. Page-side gates mirror CLI validation (GRPO requiring a reward channel is a hard CLI validate rule, moved to the submit gate to save a spawn). */
+  /* Submit: returns a failure reason on failure (fed back to the model by the AI assistant's submit_form so it can self-correct and retry); null = success. Page-side gates mirror CLI validation (GRPO requiring a reward or teacher signal is a hard CLI validate rule, moved to the submit gate to save a spawn). */
   const submit = async (): Promise<string | null> => {
     if (!model.trim()) {
       toast.error(t('tn.errModel'));
@@ -600,13 +598,8 @@ export function TrainNewPage() {
       toast.error(rlInfo.error ?? t('tn.errRlFirst'));
       return rlInfo.error ?? t('tn.errRlFirst');
     }
-    /* GRPO without a reward channel: CLI validate always rejects (ValueError: needs at least one reward channel), moved to the submit gate. Otherwise the traceback appears only after spawn and the AI side gets no reason to work with. Reward channels may also come via extra args (--orm/--prm); validation uses the merged view, same as group planning. */
-    if (
-      taskType === 'rl' &&
-      rlType === 'grpo' &&
-      !String(params.orm ?? plannerExtra.orm ?? '').trim() &&
-      !String(params.prm ?? plannerExtra.prm ?? '').trim()
-    ) {
+    /* GRPO learns from reward channels or a teacher signal; CLI validate accepts either. Extra args participate in the same merged view as group planning. */
+    if (taskType === 'rl' && rlType === 'grpo' && !hasGrpoLearningSignal(params, plannerExtra)) {
       toast.error(t('tn.errNoReward'));
       return t('tn.errNoReward');
     }
@@ -629,9 +622,10 @@ export function TrainNewPage() {
           : token && token !== '***' && params.mode === 'remote'
             ? { ...params, server_api_key: token }
             : params;
+      const defaultedParams = taskType === 'rl' ? withRlDefaults(submitParams, rlType, plannerExtra) : submitParams;
       /* Final filter (same as command preview): stale keys from other modes aren't persisted with the task */
       const filteredParams = Object.fromEntries(
-        Object.entries(submitParams).filter(([k]) => !dropScoped(k)),
+        Object.entries(defaultedParams).filter(([k]) => !dropScoped(k)),
       );
       const id = await startTrain({
         model: model.trim(),
@@ -705,7 +699,7 @@ export function TrainNewPage() {
   });
   /* Online-family predicate and condition text: shared by sampler_mode / reward channels / vLLM memory ratio */
   const onlineRlActive = (v: Record<string, string>) => v.task_type === 'rl' && ONLINE_RL_TYPES.includes(v.rl_type ?? '');
-  const ONLINE_RL_SCOPE = 'task_type=rl and rl_type in the online family (grpo/ppo/rft/gkd/opsd/mopd)';
+  const ONLINE_RL_SCOPE = 'task_type=rl and rl_type in the online family (grpo/ppo/rft/gkd)';
   const fields: ConfigField[] = [
     { key: 'task_type', label: 'task_type (task type)', value: taskType, options: ['sft', 'pt', 'rl'], apply: (v) => setTaskType(v as TaskType) },
     /* Same path as the page's algorithm selector (changeRlType also clears leftover algorithm values) */
@@ -746,11 +740,11 @@ export function TrainNewPage() {
       scopeNote: ONLINE_RL_SCOPE,
       apply: (v: string) => setRlPlacement((prev) => ({ ...prev, placement: v as RlPlacement['placement'] })),
     },
-    /* Reward channels and vLLM memory ratio (same source as the page's reward-channel section): GRPO needs at least one reward channel (CLI fail-loud, also gated at submit). Group planning (deriveGroups) reads params.orm/prm to expand reward groups; the rule-name list comes from the ormRules registry probe, and model ids are also accepted (one group per id); candidates go into orm's label for the model. The three fields needing extra guidance explicitly override label; generation_batch_size uses paramCfg defaults (i18n label/hint already present). */
+    /* Reward channels and vLLM memory ratio (same source as the page's reward-channel section): GRPO needs a reward channel or teacher signal (CLI fail-loud, also gated at submit). Group planning (deriveGroups) reads params.orm/prm to expand reward groups; the rule-name list comes from the ormRules registry probe, and model ids are also accepted (one group per id); candidates go into orm's label for the model. The three fields needing extra guidance explicitly override label; generation_batch_size uses paramCfg defaults (i18n label/hint already present). */
     ...ONLINE_RL_PARAMS.map((f) => {
       const cfg = paramCfg(f, onlineRlActive, ONLINE_RL_SCOPE);
       if (f.key === 'orm') {
-        cfg.label = `orm (${t('tf.orm')}; grpo needs at least one. Rule registry: ${ormRules.orm.join(' ') || '(probing, built-in rules such as accuracy are usable)'})`;
+        cfg.label = `orm (${t('tf.orm')}; grpo needs a reward or teacher signal. Rule registry: ${ormRules.orm.join(' ') || '(probing, built-in rules such as accuracy are usable)'})`;
       } else if (f.key === 'prm') {
         cfg.label = `prm (${t('tf.prm')}; optional, can coexist with orm)`;
       } else if (f.key === 'vllm_gpu_memory_utilization') {
@@ -773,7 +767,8 @@ export function TrainNewPage() {
     ...RL_PARAM_UNION.map(({ field, algos }) =>
       paramCfg(
         field,
-        (v) => v.task_type === 'rl' && algos.includes(v.rl_type ?? ''),
+        (v) => v.task_type === 'rl' && algos.includes(v.rl_type ?? '')
+          && (!field.visibleWhen || field.visibleWhen(v)),
         `task_type=rl and rl_type in {${algos.join('/')}}`,
       ),
     ),
@@ -1009,15 +1004,15 @@ export function TrainNewPage() {
                 />
               </Field>
               {/* Algorithm-specific params (the matching RLConfig section): switching algorithm swaps the panel */}
-              {(RL_PARAMS[rlType]?.length ?? 0) > 0 && (
+              {activeRlParams.length > 0 && (
                 <>
                   <div className="text-muted-foreground/80 mt-3.5 mb-2.5 text-[11px] font-medium tracking-[0.08em] uppercase">
                     {t('tn.rlSpecific', { algo: rlType })}
                   </div>
-                  {paramGrid(RL_PARAMS[rlType])}
+                  {paramGrid(activeRlParams)}
                 </>
               )}
-              {/* Reward channels (online family): GRPO requiring at least one is a CLI hard check; the submit gate also blocks when missing */}
+              {/* Reward channels (online family): GRPO requires a reward or teacher signal; the submit gate also blocks when missing */}
               {isOnlineRl && (
                 <>
                   <div className="text-muted-foreground/80 mt-3.5 mb-2.5 text-[11px] font-medium tracking-[0.08em] uppercase">

@@ -352,50 +352,6 @@ const RFT: PresetDef = {
   },
 };
 
-/** OPSD (single-teacher online distillation): student trajectories are re-encoded by privileged_view into a teacher view using the in-row teacher_prompt column, then the teacher forward reads logps into train_step.teacher. Who the teacher is depends on the wiring: LoRA uses the policy itself with the adapter disabled (disable-adapter self-teacher), full uses a separate frozen model (--teacher_model); turning disable_lora off gives dynamic self-teacher. The dataset is a plugin set (opsd_numina, with teacher_prompt column) */
-const OPSD: PresetDef = {
-  key: 'opsd', label: 'wf.presetOpsd', desc: 'wf.presetOpsdDesc',
-  build(t) {
-    const tail = offlineTail('o', t, 'o_data', 'o_train');
-    const teacherFwd = refForward('o_tsig', t === 'lora');
-    const nodes = layout({
-      chain: [
-        loader('o_loader', 'prompts', '4'),
-        { id: 'o_gen', type: 'generate', params: [P('num_generations', '4'), P('generation_config', GEN_ARGS)] },
-        { id: 'o_priv', type: 'privileged_view', params: [P('tokenizer', TOKENIZER), P('template_config', TEMPLATE)] },
-        onlineTrain('o_train', '1e-4'),
-      ],
-      above: { o_train: [{ id: 'o_loss', type: 'loss', params: loss('opsd') }, teacherFwd] },
-      left: [modelNode('o_policy', t)],
-      left2: [
-        dataset('o_data', '["opsd_numina#16"]', [P('external_plugins', '["examples/v5/rl/opsd/opsd_plugin.py"]')]),
-        samplerNode('o_sampler'),
-        ...(t === 'full' ? [{ id: 'o_teach', type: 'model', params: [P('model', TOKENIZER), P('train_type', 'full'), P('freeze', 'true')] } as Spec] : []),
-      ],
-      after: tail.after,
-    });
-    const edges: GraphEdge[] = [
-      E('o_data', 'data', 'o_loader', 'data'),
-      E('o_loader', 'batch', 'o_gen', 'prompts'),
-      E('o_sampler', 'sampler', 'o_gen', 'engine'),
-      E('o_gen', 'trajectory', 'o_priv', 'trajectory'),
-      E('o_priv', 'trajectory', 'o_tsig', 'trajectory'),
-      E(t === 'lora' ? 'o_policy' : 'o_teach', 'model', 'o_tsig', 'model'),
-      E('o_tsig', 'out', 'o_train', 'teacher'),
-      E('o_gen', 'trajectory', 'o_train', 'batch'),
-      E('o_loss', 'loss', 'o_train', 'loss'),
-      E('o_policy', 'model', 'o_train', 'model'),
-      ...(t === 'full' ? [E('o_train', 'model', 'o_ckpt', 'model')] : []),
-      E('o_train', 'then', 'o_loader', 'after'),
-      ...tail.edges,
-    ];
-    return {
-      key: 'opsd', label: OPSD.label, desc: OPSD.desc, nodes, edges,
-      frames: [frameOf('o_loop', 'wf.frameTrainLoop', 'wf.noteOpsd', nodes, ['o_loader', 'o_gen', 'o_priv', 'o_tsig', 'o_train'])],
-    };
-  },
-};
-
 /** RSI (research iteration): multi-turn agentic main chain—the rollout engine runs tool-calling episodes in a sandbox (toolset declaration, environment lease), generate's episode port replaces plain sampling; the judge is a scoring-function param of score */
 const RSI: PresetDef = {
   key: 'rsi', label: 'wf.presetRsi', desc: 'wf.presetRsiDesc',
@@ -660,7 +616,7 @@ export const clonePreset = (p: Preset): Preset => ({
   frames: (p.frames ?? []).map((f) => ({ ...f, memberIds: f.memberIds ? [...f.memberIds] : undefined })),
 });
 
-export const PRESET_DEFS: PresetDef[] = [GRPO, PPO, RFT, OPSD, SFT, DPO, KTO, EMBEDDING, RERANKER, SEQ_CLS, DECISION, RSI];
+export const PRESET_DEFS: PresetDef[] = [GRPO, PPO, RFT, SFT, DPO, KTO, EMBEDDING, RERANKER, SEQ_CLS, DECISION, RSI];
 
 export const presetDefOf = (key: string): PresetDef | undefined => PRESET_DEFS.find((d) => d.key === key);
 

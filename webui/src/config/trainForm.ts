@@ -187,7 +187,7 @@ export const ONLINE_RL_PARAMS: ParamField[] = [
   { key: 'generation_batch_size', label: 'tf.genBatch', kind: 'number', hint: 'tf.genBatchHint', placeholderKey: 'tf.genBatchPh' },
 ];
 
-/* Per-algorithm RL params (RLConfig section mirror, key = flag name). Only the top knobs of each section that visibly change behavior; long-tail (CHORD, f-divergence, importance-sampling layers, etc.) goes through the extra args ("will be executed"). GKD accepts one or more teacher_model entries; multiple teachers require teacher_tags, and self-teacher reuses the policy actor. */
+/* Per-algorithm RL params (RLConfig section mirror, key = flag name). Only the top knobs of each section that visibly change behavior; long-tail (CHORD, f-divergence, importance-sampling layers, etc.) goes through the extra args ("will be executed"). GKD accepts one or more teacher_model entries; multiple teachers require teacher_tags. A same-model LoRA teacher reuses the policy's base view, while full tuning loads a frozen teacher. */
 export const RL_PARAMS: Record<string, ParamField[]> = {
   dpo: [
     { key: 'beta', label: 'tf.beta', kind: 'number', hint: 'tf.betaHint', placeholder: '0.1' },

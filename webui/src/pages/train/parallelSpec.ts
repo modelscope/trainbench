@@ -110,7 +110,7 @@ export interface DeriveGroupsInput {
   rlType?: string;
   tuner: 'lora' | 'full' | 'trainable_tokens';
   params: Record<string, string | number | boolean>;
-  /** Policy model id: a single teacher equal to the policy without teacher adapters is the dynamic self-teacher and creates no group. */
+  /** Policy model id: a same-model LoRA teacher without teacher adapters reuses the policy; full tuning loads a frozen copy. */
   model?: string;
   /** Card pool for sft/pt (= training group card count) */
   nproc: number;
@@ -172,13 +172,13 @@ export function deriveGroups(input: DeriveGroupsInput): PlannerGroup[] {
       groups.push({ key: 'ref', label: 'planner.groupRef', detail: { key: 'planner.groupRefDetail' }, count: 1, cards: takeCards(), kind: 'mesh', flag: 'ref_parallel_spec', color: GROUP_COLORS.ref });
     }
   }
-  /* Teacher groups mirror teacher_group_requests: model teachers reuse the training mesh; sampler teachers get an independent tp/dp mesh. A single teacher equal to the policy without teacher adapters is resolved as dynamic self-teacher and creates no group. */
+  /* Teacher groups mirror teacher_group_requests: model teachers reuse the training mesh; sampler teachers get an independent tp/dp mesh. A same-model LoRA teacher without teacher adapters reuses the policy's base view; full tuning loads a frozen teacher group. */
   const teacherList = typeof params.teacher_model === 'string' && params.teacher_model.trim()
     ? params.teacher_model.trim().split(/\s+/).filter(Boolean)
     : [];
   const teacherAdapters = params.teacher_adapters;
   const hasTeacherAdapters = typeof teacherAdapters === 'string' && Boolean(teacherAdapters.trim());
-  const selfDistill = teacherList.length === 1 && input.model !== undefined
+  const selfDistill = tuner !== 'full' && teacherList.length === 1 && input.model !== undefined
     && teacherList[0] === input.model.trim() && !hasTeacherAdapters;
   const teacherCount = teacherList.length > 0 && !selfDistill ? teacherList.length : 0;
   if (teacherCount > 0) {

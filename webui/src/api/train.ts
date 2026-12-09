@@ -96,6 +96,12 @@ export async function stopTrain(id: string): Promise<void> {
   if (!res.ok) throw new Error(tStatic('api.stopFailed', { status: res.status }));
 }
 
+/** Delete a finished task's record from the list (task table entry + history index entry). The run directory with checkpoints stays on disk; refused while running/starting. */
+export async function deleteTrainRecord(id: string): Promise<void> {
+  const res = await apiFetch(`${apiBase()}/api/train/${encodeURIComponent(id)}?purge=1`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(tStatic('api.stopFailed', { status: res.status }));
+}
+
 /** Checkpoint entry: path is absolute (used directly by resume); usually not enumerable locally for remote tasks */
 export interface TrainCheckpoint {
   name: string;

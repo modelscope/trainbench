@@ -50,8 +50,12 @@ export function ScriptsListPage() {
   const refresh = useCallback(async () => {
     try {
       const list = await listScripts();
-      /* Sidebar script list = saves checked by the user (running tasks can be checked too and stay after finishing); unsaved tasks are only visible in the research detail script panel (where the save checkbox lives). */
-      const visible = list.filter((x) => x.saved === true);
+      /* The list mixes two origins: page-initiated tasks (manual new/rerun, no conv) show unless the user
+         explicitly deleted them (saved === false via the row action — removal defers the task to TTL cleanup,
+         which purges the archive 7 days after the end); conversation/research-initiated scripts (the AI's
+         run_script, with conv) stay hidden until saved via the research panel's checkbox, keeping one-off glue
+         scripts from flooding the list. "Saved" additionally means TTL exemption and a sidebar entry. */
+      const visible = list.filter((x) => x.saved === true || (!x.conv && x.saved !== false));
       setRaw(visible);
       setTasks(visible.map(toTaskItem));
     } catch {
@@ -83,8 +87,6 @@ export function ScriptsListPage() {
           },
           onRename: async (id, name) => {
             await renameScript(id, name);
-            /* The sidebar 'Recent' list stores the label snapshot taken at start; keep it in sync after renames */
-            renameRecent(`scripts:${id}`, name);
             await refresh();
           },
           onStop: async (id) => {

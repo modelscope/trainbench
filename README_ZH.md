@@ -107,9 +107,8 @@ TrainBench 直接重放。完整流程见
 [ms-swift](https://github.com/modelscope/ms-swift) 仓库、
 [modelscope-skills](https://github.com/modelscope/modelscope-skills) 仓库与
 [huggingface/skills](https://github.com/huggingface/skills) 仓库拷贝到
-`public/skills/`，三个源仓库保持唯一事实源。swift 技能默认从 ms-swift 的 `main`
-分支拉取，main 未到 5.0 时自动回退 `dev-swift-v5`。`SWIFT_SKILLS_REF`、
-`MODELSCOPE_SKILLS_REF` 与 `HF_SKILLS_REF` 可覆盖拉取的 ref；运行时消费
+`public/skills/`，三个源仓库保持唯一事实源。swift 技能从 ms-swift 的 `main` 分支拉取。
+`SWIFT_SKILLS_REF`、`MODELSCOPE_SKILLS_REF` 与 `HF_SKILLS_REF` 可覆盖拉取的 ref；运行时消费
 哪一组跟随 hub 开关（默认 ModelScope，开启后走 HuggingFace）。
 
 ## 许可证

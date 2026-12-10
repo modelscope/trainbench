@@ -273,7 +273,7 @@ export function ParallelPlanner({
   }, [open, model, structure, structureLoading, structureError, onFetchStructure]);
 
   const pool = cardsPool ?? totalCards;
-  /* Effective group view (auto worldsize): group card count = product of the spec's rank dims (specs default = pure DP, keeping the allocation from the group list); sample group disaggregated = engine world, colocate overlaying training cards = 0 */
+  /* Effective group view (auto worldsize): group card count = product of the spec's rank dims (specs default = pure DP, keeping the allocation from the group list); sample group standalone = engine world, colocate overlaying training cards = 0 */
   const effGroups: PlannerGroup[] = groups.map((g) => {
     if (g.kind === 'vllm') {
       return g.cards === 0 ? g : { ...g, cards: draft.vllmDims.dp * draft.vllmDims.tp * draft.vllmDims.pp };

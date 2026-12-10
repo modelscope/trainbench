@@ -1,6 +1,6 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
-/** Placement planner for actor/sampler dual groups in online RL (grpo/ppo/rft/gkd). This component only handles the placement shape (colocate / disaggregated) with count checks and summaries for the segment string; per-group card count stepping lives in the 'GPUs and sharding groups' dialog (writing back the segment string), as does intra-group parallelism (spec / vllm engine shape). Placement semantics follow swift plan_device_groups: with colocate the sample group time-shares the training group's cards (CLI default); with disaggregated placement each group's ranks are contiguous and disjoint, requiring an explicit --sampler_mode disaggregated. */
+/** Placement planner for actor/sampler dual groups in online RL (grpo/ppo/rft/gkd). This component only handles the placement shape (colocate / standalone) with count checks and summaries for the segment string; per-group card count stepping lives in the 'GPUs and sharding groups' dialog (writing back the segment string), as does intra-group parallelism (spec / vllm engine shape). Placement semantics follow swift plan_device_groups: with colocate the sample group time-shares the training group's cards (CLI default); with standalone placement each group's ranks are contiguous and disjoint, requiring an explicit --sampler_mode standalone. */
 import { Field, SegmentedControl } from '@/components/FormField';
 import { useT, type MessageKey } from '@/i18n';
 
@@ -9,7 +9,7 @@ type TFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
 
 /** Form state: groups is the raw comma-separated string; parsing lives in the derived function (single source of truth) */
 export interface RlPlacement {
-  placement: 'disaggregated' | 'colocate';
+  placement: 'standalone' | 'colocate';
   groups: string;
 }
 
@@ -50,13 +50,13 @@ export function parseRlPlacement(
     if (!Number.isInteger(n) || n < 1) return { ...empty, error: t('rl.errSeg', { i: i + 1, v: raw[i] }) };
     segments.push(n);
   }
-  if (value.placement === 'disaggregated' && segments.length < 2) {
+  if (value.placement === 'standalone' && segments.length < 2) {
     return { ...empty, error: t('rl.errNeedTwo') };
   }
   const actorCards = segments[0];
   /* colocate: the sampler overlays the training cards (separate rank space, no segment of its own); auxiliary groups still take one segment each - matching plan_device_groups, which appends disjoint ranks for them under both placements */
-  const samplerCards = value.placement === 'disaggregated' ? (segments[1] ?? 0) : 0;
-  const auxSegments = value.placement === 'disaggregated' ? segments.slice(2) : segments.slice(1);
+  const samplerCards = value.placement === 'standalone' ? (segments[1] ?? 0) : 0;
+  const auxSegments = value.placement === 'standalone' ? segments.slice(2) : segments.slice(1);
   /* GKD uses one equal-width auxiliary segment per distinct teacher. */
   if (auxSegments.length > 0 && opts.teacherRequired) {
     const k = opts.teacherCount ?? 0;
@@ -100,7 +100,7 @@ export function RlGpuPlanner({
 }) {
   const { t } = useT();
   const info = parseRlPlacement(value, totalGpus, teacherOpts, t);
-  /* Physical segment count (what the user must fill): colocate = 1 training segment + auxiliary segments; disaggregated = training + sample + auxiliary segments */
+  /* Physical segment count (what the user must fill): colocate = 1 training segment + auxiliary segments; standalone = training + sample + auxiliary segments */
   const segmentCount = info.valid ? (value.placement === 'colocate' ? 1 : 2) + info.auxSegments.length : 0;
   const mismatch = info.valid && expectedSegments !== undefined && segmentCount !== expectedSegments;
   return (
@@ -113,7 +113,7 @@ export function RlGpuPlanner({
           value={value.placement}
           onChange={(v) => onChange({ ...value, placement: v as RlPlacement['placement'] })}
           options={[
-            { value: 'disaggregated', label: t('rl.disaggregated') },
+            { value: 'standalone', label: t('rl.standalone') },
             { value: 'colocate', label: t('rl.colocate') },
           ]}
         />

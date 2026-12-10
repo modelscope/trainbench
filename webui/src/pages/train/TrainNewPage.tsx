@@ -109,7 +109,7 @@ export function TrainNewPage() {
   }, [taskType, rlType]);
   const [gpuSel, setGpuSel] = useState<GpuSelection>(EMPTY_GPU_SELECTION);
   /* Online RL dual-group GPU assignment (actor/sampler); groups is the raw comma-separated string, parsed in the derived function */
-  const [rlPlacement, setRlPlacement] = useState<RlPlacement>({ placement: 'disaggregated', groups: '' });
+  const [rlPlacement, setRlPlacement] = useState<RlPlacement>({ placement: 'standalone', groups: '' });
   /* Parallel plan (adjusted in the GPU & sharding modal, written back live to the command preview and submission); default = pure DP on transformers */
   const [plan, setPlan] = useState<ParallelPlan>(defaultPlan());
   /* Reward rule-name registry (decides whether an orm/prm entry is a rule name or a model id, i.e. whether it occupies a group) */
@@ -485,8 +485,8 @@ export function TrainNewPage() {
   /* Fallback shape when the segment string mismatches or is empty (training group takes the remainder, 1 card per other segment): the group list always takes the full structure, otherwise the modal and segment-count validation drift with the degraded list; the mismatch is repaired by the reset effect below */
   const fallbackInfo: RlPlacementInfo = {
     valid: false,
-    actorCards: Math.max(1, totalGpus - (rlPlacement.placement === 'disaggregated' ? 1 : 0)),
-    samplerCards: rlPlacement.placement === 'disaggregated' ? 1 : 0,
+    actorCards: Math.max(1, totalGpus - (rlPlacement.placement === 'standalone' ? 1 : 0)),
+    samplerCards: rlPlacement.placement === 'standalone' ? 1 : 0,
     auxSegments: [],
     auxCards: 0,
     totalCards: totalGpus,
@@ -505,7 +505,7 @@ export function TrainNewPage() {
   });
   /* Under remote the parallel layout is owned entirely by the server-side deployment config (the CLI's build_dp_mesh only serves local/ray; auxiliary specs are rejected fail-loud under remote). Parallel-plan flags never enter a remote command, and plan state restores as-is when switching back to local. */
   const planFlagMap = isRemoteMode ? {} : planFlags(plan, groups);
-  /* Physical segment count the user must fill (RlGpuPlanner alignment check): colocate = 1 training segment, disaggregated = train + sampler; auxiliary groups expand by count (K teachers / N orm models, one segment each) */
+  /* Physical segment count the user must fill (RlGpuPlanner alignment check): colocate = 1 training segment, standalone = train + sampler; auxiliary groups expand by count (K teachers / N orm models, one segment each) */
   const expectedSegments = (rlPlacement.placement === 'colocate' ? 1 : 2)
     + groups.filter((g) => g.key !== 'model' && g.key !== 'sampler').reduce((a, g) => a + g.count, 0);
   /* Backfill the default allocation when segments and group structure mismatch on first entry or after an algorithm/placement switch: training group takes the remainder, 1 card per other segment (the usual source of per-group card counts is the segment string derived from spec on modal confirm) */
@@ -550,7 +550,7 @@ export function TrainNewPage() {
       `--tuner ${tuner}`,
       ...(plugins.length ? [`--external_plugins ${plugins.map(shellWord).join(' ')}`] : []),
       ...(nproc > 1 ? [`--nproc_per_node ${nproc}`] : []),
-      /* Online RL dual-group placement: the CLI default is colocate, disaggregated must be declared explicitly */
+      /* Online RL dual-group placement: the CLI default is colocate, standalone must be declared explicitly */
       ...(isOnlineRl && rlInfo.valid ? [`--sampler_mode ${rlPlacement.placement}`] : []),
       /* Parallel-plan flags (written back live from the modal): backend choice and per-group spec / vllm engine shape */
       ...Object.entries(planFlagMap).map(([k, v]) => `--${k} ${shellWord(String(v))}`),
@@ -713,7 +713,7 @@ export function TrainNewPage() {
     { key: 'dataset', label: t('tn.fDataset'), value: datasets.join(' '), apply: (v) => setDatasets(v.split(/[\s,]+/).filter(Boolean)) },
     { key: 'tuner', label: t('tn.tunerLabel'), value: tuner, options: isRemoteMode ? ['lora'] : ['lora', 'full', 'trainable_tokens'], apply: (v) => setTuner(v as Tuner) },
     { key: 'external_plugins', label: 'external_plugins (plugin files/dirs/hub ids, several separated by spaces)', value: plugins.join(' '), apply: (v) => setPlugins(v.split(/[\s,]+/).filter(Boolean)) },
-    /* GPUs and RL placement: the AI only writes two coarse knobs (card ids/count, colocate/disaggregated); parallel_spec/segment string aren't written by it. The existing self-heal chain resets a mismatched segment string to the default allocation when card count or placement changes; fine mesh dimensions stay in the GPU & sharding modal. Without these two, if the AI switches task_type=rl while the pool stays unchanged, validation reports 'N cards exceed M available' and the AI can't fix that (GpuPicker/rlPlacement aren't in its writable surface). */
+    /* GPUs and RL placement: the AI only writes two coarse knobs (card ids/count, colocate/standalone); parallel_spec/segment string aren't written by it. The existing self-heal chain resets a mismatched segment string to the default allocation when card count or placement changes; fine mesh dimensions stay in the GPU & sharding modal. Without these two, if the AI switches task_type=rl while the pool stays unchanged, validation reports 'N cards exceed M available' and the AI can't fix that (GpuPicker/rlPlacement aren't in its writable surface). */
     {
       key: 'gpus',
       label: `gpus (${gpuSel.mode === 'local' ? 'local card ids, comma separated, e.g. 0,2,3; avoid cards in use' : 'declared card count, e.g. 4'})`,
@@ -737,9 +737,9 @@ export function TrainNewPage() {
     },
     {
       key: 'sampler_mode',
-      label: 'sampler_mode (RL placement: colocate = sampler and training share the cards; disaggregated = separate shards, at least 2 cards)',
+      label: 'sampler_mode (RL placement: colocate = sampler and training share the cards; standalone = sampler on its own cards, at least 2 cards)',
       value: rlPlacement.placement,
-      options: ['colocate', 'disaggregated'] as const,
+      options: ['colocate', 'standalone'] as const,
       active: onlineRlActive,
       scopeNote: ONLINE_RL_SCOPE,
       apply: (v: string) => setRlPlacement((prev) => ({ ...prev, placement: v as RlPlacement['placement'] })),

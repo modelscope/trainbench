@@ -1905,7 +1905,7 @@ function datasetEntry(name: string): { name: string; bytes?: number; mtimeMs?: n
 function writeTrainLineage(task: TrainTask): void {
   const remote = task.params.mode === 'remote';
   /* Records the endpoint actually used (task-level param or global preference); resume and monitoring locate the server by it */
-  const remoteEndpoint = remote ? effectiveRemoteEndpoint(task) : null;
+  const remoteEndpoint = remote ? remoteTrainingEndpoint(task) : null;
   const checkpoints = listTrainCheckpoints(task.outputDir).map((c) => ({
     name: c.name,
     path: join(task.outputDir, c.name),
@@ -1975,8 +1975,10 @@ function serverBaseEnv(): string {
 function remoteEndpointPref(): { baseUrl: string; apiKey: string } {
   const saved = loadTrainbenchSettings();
   /* The MS PAT doubles as the twinkle-server credential: an explicit server key wins,
-     otherwise the MS token (settings file or MS_TOKEN env) permeates into remote training. */
-  const apiKey = String(saved.serverApiKey ?? '').trim() || String(saved.msToken ?? '').trim();
+     otherwise the MS token (settings file or MS_TOKEN env) permeates into remote training.
+     The display mask is never a credential. */
+  const serverKey = String(saved.serverApiKey ?? '').trim();
+  const apiKey = (serverKey && serverKey !== MASK ? serverKey : '') || String(saved.msToken ?? '').trim();
   return { baseUrl: String(saved.serverBaseUrl ?? '').trim() || serverBaseEnv(), apiKey };
 }
 
@@ -2009,17 +2011,37 @@ function effectiveRemoteEndpoint(
   /* Visitors never choose the endpoint: expo keeps the machine's configured gateway, so a task-level
    * base URL cannot aim the machine credential (or a visitor token) at an arbitrary host. */
   const ownBase = launchMode() === 'expo' ? '' : String(task.params.server_base_url ?? '').trim();
-  const baseUrl = (ownBase || pref.baseUrl || twinkleDefaultBase()).replace(/\/+$/, '');
+  const configuredBase = pref.baseUrl || twinkleDefaultBase();
+  const baseUrl = (ownBase || configuredBase).replace(/\/+$/, '');
   /* '***' is the persisted/display mask, never a credential: treat it as absent so a masked
-     value copied back into a new task falls through to the preference injection chain. */
+     value copied back into a new task falls through to the preference injection chain. A
+     preference key is bound to the configured endpoint; never forward it to a different host. */
   const rawKey = String(task.params.server_api_key ?? '').trim();
-  const apiKey = (rawKey === '***' ? '' : rawKey) || pref.apiKey;
+  const taskKey = rawKey === MASK ? '' : rawKey;
+  const configuredEndpoint = twinkleApiBase(baseUrl) === twinkleApiBase(configuredBase);
+  const apiKey = taskKey || (configuredEndpoint ? pref.apiKey : '');
   return baseUrl ? { baseUrl, apiKey } : null;
+}
+
+function remoteTrainingEndpoint(task: { params: Record<string, string | number | boolean> }) {
+  const endpoint = effectiveRemoteEndpoint(task);
+  if (!endpoint) return null;
+  const saved = loadTrainbenchSettings();
+  const machineKey = machineServerKeyFor(endpoint.baseUrl);
+  const msToken = String(saved.msToken ?? '').trim();
+  /* Expo tasks carry the visitor token, and normal-mode forms auto-inject the MS token.
+     Neither authenticates to a machine-configured private gateway. Only for that exact
+     endpoint, substitute the dedicated server key; an explicit task key still wins in
+     normal mode. Visitor-scoped listings never call this resolver. */
+  if (machineKey && (launchMode() === 'expo' || !endpoint.apiKey || endpoint.apiKey === msToken)) {
+    return { ...endpoint, apiKey: machineKey };
+  }
+  return endpoint;
 }
 
 /** Spawn argv for the remote endpoint: the endpoint is always resolvable (hub default as fallback); apiKey is not injected when empty (server auth disabled) */
 function remoteEndpointArgs(task: { params: Record<string, string | number | boolean> }): string[] {
-  const endpoint = effectiveRemoteEndpoint(task);
+  const endpoint = remoteTrainingEndpoint(task);
   if (!endpoint) return [];
   return ['--server_base_url', endpoint.baseUrl, ...(endpoint.apiKey ? ['--server_api_key', endpoint.apiKey] : [])];
 }
@@ -2054,6 +2076,14 @@ async function assertRemoteEndpointReachable(baseUrl: string): Promise<void> {
 function twinkleApiBase(baseUrl: string): string {
   const base = baseUrl.replace(/\/+$/, '');
   return base.endsWith('/api/v1') ? base : `${base}/api/v1`;
+}
+
+/** The dedicated machine credential for this exact configured gateway, never for a caller-chosen host. */
+function machineServerKeyFor(baseUrl: string): string {
+  const saved = loadTrainbenchSettings();
+  const key = String(saved.serverApiKey ?? '').trim();
+  const machineBase = String(saved.serverBaseUrl ?? '').trim() || serverBaseEnv() || twinkleDefaultBase();
+  return key && key !== MASK && twinkleApiBase(baseUrl) === twinkleApiBase(machineBase) ? key : '';
 }
 
 /* Read-only twinkle-server listings, cached 1h per (listing, endpoint, token hash); failures never cached, concurrent same-key requests share one in-flight call.
@@ -3701,7 +3731,7 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
   }
   /* Remote form: the checkpoint lives on the server (twinkle:// URI) and is scored through the same gateway with adapter_uri - no local card, no local checkpoint directory */
   if (task.params.mode === 'remote') {
-    const endpoint = effectiveRemoteEndpoint(task);
+    const endpoint = remoteTrainingEndpoint(task);
     const block = async (text: string): Promise<void> => {
       await pushResearchEvent(session.id, 'eval-blocked', text);
       await mutateResearch(session.id, (s) => {
@@ -5565,10 +5595,10 @@ function swiftApiPlugin(): Plugin {
         res.end(JSON.stringify({ hub: hubMode(), locked: hubEnvLocked() }));
       });
 
-            /* Remote listings: token = the visitor's x-swift-api-key header (expo), else the machine-side key (normal). Endpoint: query base (honored only with a header token - never forward the machine-side key to a caller-chosen URL) > settings serverBaseUrl > TRAINBENCH_SERVER_BASE_URL > hub default.
-         400 without a credential, 502 on an upstream error. */
+      /* Remote listings: LoRAs are visitor-scoped, so they always use the visitor's x-swift-api-key header when present. Model capabilities are server-wide: if a visitor token is rejected by the machine-configured endpoint, retry with the machine-side server key. A visitor-selected endpoint only ever receives the visitor's token. Endpoint: query base (honored only with a header token) > settings serverBaseUrl > TRAINBENCH_SERVER_BASE_URL > hub default. 400 without a credential, 502 on an upstream error. */
       const remoteListing = (
         load: (endpoint: { baseUrl: string; apiKey: string }) => Promise<Record<string, unknown>>,
+        opts: { fallbackMachineServerKey?: boolean } = {},
       ) =>
         async (req: { headers: Record<string, string | string[] | undefined>; url?: string }, res: ServerResponse) => {
           res.setHeader('Content-Type', 'application/json');
@@ -5577,13 +5607,29 @@ function swiftApiPlugin(): Plugin {
             const headerKey = String(req.headers['x-swift-api-key'] ?? '').trim();
             const visitorKey = headerKey === MASK ? '' : headerKey;
             const callerBase = visitorKey ? (new URL(req.url ?? '', 'http://localhost').searchParams.get('base') ?? '').trim() : '';
+            const saved = loadTrainbenchSettings();
+            const machineServerKey = String(saved.serverApiKey ?? '').trim();
+            const machineBase = String(saved.serverBaseUrl ?? '').trim() || serverBaseEnv() || twinkleDefaultBase();
+            const machineEndpoint = launchMode() === 'expo' || !callerBase || twinkleApiBase(callerBase) === twinkleApiBase(machineBase);
+            /* Capabilities are read-only and not visitor-scoped. Keep visitor auth first; only an
+               auth failure on the machine endpoint may retry with the dedicated server key. Never send
+               that key to a caller-chosen host. LoRA listings never take this fallback. */
+            const canFallback = opts.fallbackMachineServerKey && !!visitorKey && !!machineServerKey
+              && machineServerKey !== MASK && machineEndpoint;
             const endpoint = effectiveRemoteEndpoint({ params: { mode: 'remote', server_base_url: callerBase, server_api_key: visitorKey } });
             if (!endpoint?.apiKey) {
               res.statusCode = 400;
               res.end(JSON.stringify({ error: 'no credential: send x-swift-api-key or configure an MS token' }));
               return;
             }
-            res.end(JSON.stringify({ baseUrl: endpoint.baseUrl, ...(await load(endpoint)) }));
+            let value: Record<string, unknown>;
+            try {
+              value = await load(endpoint);
+            } catch (e) {
+              if (!canFallback || !/\b(401|403)\b/.test(String(e))) throw e;
+              value = await load({ ...endpoint, apiKey: machineServerKey });
+            }
+            res.end(JSON.stringify({ baseUrl: endpoint.baseUrl, ...value }));
           } catch (e) {
             res.statusCode = 502;
             res.end(JSON.stringify({ error: String(e instanceof Error ? e.message : e) }));
@@ -5593,7 +5639,7 @@ function swiftApiPlugin(): Plugin {
       /* Trainable models: GET /api/remote-models -> { models, baseUrl } */
       server.middlewares.use('/api/remote-models', remoteListing(async (ep) => ({
         models: await fetchRemoteModels(ep.baseUrl, ep.apiKey),
-      })));
+      }), { fallbackMachineServerKey: true }));
 
       /* LoRA checkpoints of the visitor's remote runs: GET /api/remote-loras -> { loras, baseUrl } */
       server.middlewares.use('/api/remote-loras', remoteListing(async (ep) => ({
@@ -5754,8 +5800,39 @@ function swiftApiPlugin(): Plugin {
       }, WORKFLOW_REAP_INTERVAL_MS);
       server.httpServer?.on('close', () => clearInterval(workflowReapTimer));
 
+      /* Prepare auth before session reuse as well as cold start: run submits an update declaration,
+         so a machine-endpoint graph must keep the key empty even when prewarm already booted the child. */
+      function prepareWorkflowRemoteAuth(graph: { resource?: any }): Record<string, string> {
+        if (graph.resource?.mode !== 'remote') return {};
+        const rawDeclKey = String(graph.resource?.server_api_key ?? '').trim();
+        const declKey = rawDeclKey === MASK ? '' : rawDeclKey;
+        const pref = remoteEndpointPref();
+        const prefKey = pref.apiKey.trim();
+        const configuredBase = pref.baseUrl || twinkleDefaultBase();
+        const endpoint = String(graph.resource?.server_url ?? '').trim() || configuredBase;
+        const machineKey = machineServerKeyFor(endpoint);
+        const msToken = String(loadTrainbenchSettings().msToken ?? '').trim();
+        const useMachineKey = !!machineKey
+          && (launchMode() === 'expo' || !declKey || declKey === msToken);
+        /* Expo declarations carry the visitor token, and normal-mode forms may auto-inject the MS
+           token. Neither authenticates to a machine-configured private gateway. Substitute the
+           dedicated machine key only for that exact endpoint, pass it through the child environment,
+           and keep it out of graph.json. A visitor-selected host never receives that key. */
+        if ((useMachineKey || rawDeclKey === MASK) && graph.resource) graph.resource.server_api_key = '';
+        const configuredEndpoint = twinkleApiBase(endpoint) === twinkleApiBase(configuredBase);
+        const authKey = useMachineKey ? machineKey : declKey || (configuredEndpoint ? prefKey : '');
+        /* An explicit declaration key is read from graph.json. Otherwise set the child token
+           explicitly, including an empty value, so a custom endpoint cannot inherit a machine token
+           from the parent environment. */
+        return useMachineKey || !declKey ? { TWINKLE_SERVER_TOKEN: authKey } : {};
+      }
+
       /* Only start/reuse the process; the call site acquires the busy lock before sending update/run. GPU allocation is part of the declared resource section: the session reads it from graph.json itself (CUDA_VISIBLE_DEVICES set inside the child for local GPU picks; ray.init(address) in cluster mode); the middleware sets up no separate GPU-pick channel. */
-      function ensureSession(key: string, graph: { nodes: any[]; edges: any[]; resource?: any }): WorkflowSession {
+      function ensureSession(
+        key: string,
+        graph: { nodes: any[]; edges: any[]; resource?: any },
+        remoteAuthEnv: Record<string, string> = prepareWorkflowRemoteAuth(graph),
+      ): WorkflowSession {
         const existing = workflowKeys.get(key);
         const live = existing ? workflowSessions.get(existing) : undefined;
         if (live && workflowSessionAlive(live)) {
@@ -5778,12 +5855,6 @@ function swiftApiPlugin(): Plugin {
           resource: graph.resource,
           secretOnDisk: !!graph.resource?.server_api_key,
         };
-        /* Remote-auth inheritance: when the declaration carries no server_api_key, prefill TWINKLE_SERVER_TOKEN from the settings-page preference (remoteEndpointPref: explicit key wins, else the MS token — same chain as the CLI --server_api_key injection). init_twinkle_client falls back to that env var when api_key=None, and the python bootstrap only overwrites it when the declaration carries its own key. A frontend form prefill is impossible here: GET /api/settings masks credentials, so the browser never holds the real value. */
-        const declKey = String(graph.resource?.server_api_key ?? '').trim();
-        const prefKey = remoteEndpointPref().apiKey.trim();
-        const remoteAuthEnv = graph.resource?.mode === 'remote' && !declKey && prefKey && prefKey !== '***'
-          ? { TWINKLE_SERVER_TOKEN: prefKey }
-          : {};
         const proc = spawn(resolvePython(), ['-m', 'swift.dev.webui.session', join(dir, 'graph.json')], {
           cwd: dir,
           env: {
@@ -6336,7 +6407,8 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               res.end(JSON.stringify({ error: tStatic('api.srvRemoteLoraOnlyNodes', { nodes: warmFull.join('、') }) }));
               return;
             }
-            const session = ensureSession(key, graph);
+            const remoteAuthEnv = prepareWorkflowRemoteAuth(graph);
+            const session = ensureSession(key, graph, remoteAuthEnv);
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ id: session.id, state: session.state }));
             return;
@@ -6374,7 +6446,8 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             const mode = rawMode === 'component' || rawMode === 'full'
               ? rawMode : (target ? 'component' : 'full');
             const steps = Number.isInteger(body?.steps) ? body.steps : undefined;
-            const session = ensureSession(key, graph);
+            const remoteAuthEnv = prepareWorkflowRemoteAuth(graph);
+            const session = ensureSession(key, graph, remoteAuthEnv);
             if (['queued', 'running', 'stopping', 'releasing'].includes(session.state)) {
               res.statusCode = 409;
               res.setHeader('Content-Type', 'application/json');
@@ -6434,7 +6507,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             if (failure?.rebuild && !session.lastRun) {
               sendSessionCommand(session, { op: 'release' });
               session.state = 'released';
-              const fresh = ensureSession(key, graph);
+              const fresh = ensureSession(key, graph, remoteAuthEnv);
               fresh.state = 'queued';
               failure = await tryUpdate(fresh);
               if (!failure) {
@@ -6569,7 +6642,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             const remote = task.params.mode === 'remote';
             /* Remote form: checkpoints live in the server-side store (twinkle:// URI) and the local output is not enumerable — forward the server's training_runs API (run id parsed from the driver log echo). */
             if (remote) {
-              const endpoint = effectiveRemoteEndpoint(task);
+              const endpoint = remoteTrainingEndpoint(task);
               if (!endpoint) {
                 res.statusCode = 409;
                 res.setHeader('Content-Type', 'application/json');
@@ -6654,7 +6727,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             const body = (await readJsonBody(req)) as { keep?: unknown };
             const keep = Number.isInteger(body.keep) && (body.keep as number) > 0 ? (body.keep as number) : 1;
             if (task.params.mode === 'remote') {
-              const endpoint = effectiveRemoteEndpoint(task);
+              const endpoint = remoteTrainingEndpoint(task);
               if (!endpoint || !task.remoteRunId) {
                 res.statusCode = 409;
                 res.setHeader('Content-Type', 'application/json');
@@ -6937,7 +7010,9 @@ if (req.method === 'POST' && !seg0) {
               if (TRAIN_OWNED_KEYS.has(k)) continue;
               if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') params[k] = v;
             }
-            /* Exhibition mode: the visitor's token is the remote credential (it lives in the browser, so the machine-side preference chain has nothing to offer), and a dataset that resolves on this machine belongs to someone else - only hub ids reach the remote service */
+            /* Exhibition mode: the visitor's token identifies the task owner. The training-endpoint
+               resolver may replace it with the machine server key for the configured private gateway;
+               a dataset that resolves on this machine belongs to someone else - only hub ids reach the remote service */
             if (launchMode() === 'expo') {
               const key = visitorKey(req);
               if (!key) {
@@ -6946,7 +7021,7 @@ if (req.method === 'POST' && !seg0) {
                 res.end(JSON.stringify({ error: tStatic('api.srvExpoTrainTokenRequired') }));
                 return;
               }
-              /* The visitor's token is the only remote-training credential here: a value coming from a stale snapshot or from a machine-side form must not outrank it */
+              /* The visitor's token is the default remote-training credential here: a value coming from a stale snapshot or from a machine-side form must not outrank it. remoteTrainingEndpoint substitutes the dedicated machine key only for the machine-configured gateway. */
               params.server_api_key = key;
               const localRefs = [...datasets, ...valDatasets].filter(isLocalDatasetRef);
               if (localRefs.length) {
@@ -7001,7 +7076,7 @@ if (req.method === 'POST' && !seg0) {
             }
             /* Remote endpoint snapshot is pinned per task: task params > global preferences > hub defaults (ms→modelscope.cn/twinkle, hf→modelscope.ai/twinkle, read live per hubMode). The resolved result is written back to params.server_base_url — list/detail show where this training run actually runs, with the same field semantics as resume restoration (argv→params); credentials are not pinned (server_api_key keeps its injection chain via task params or global preferences). Reachability is probed before pinning: the CLI retries forever on an unreachable endpoint, so failing to connect within 3s rejects creation with 400 and the error is shown on the creation form. */
             if (params.mode === 'remote') {
-              const endpoint = effectiveRemoteEndpoint({ params });
+              const endpoint = remoteTrainingEndpoint({ params });
               if (endpoint) {
                 try {
                   await assertRemoteEndpointReachable(endpoint.baseUrl);
@@ -7126,7 +7201,7 @@ if (req.method === 'POST' && !seg0) {
               pushTrainLog(task, errMsg('[TrainBench] 用户停止训练', '[TrainBench] Training stopped by user'));
               /* Remote form: killing the local driver only stops the request source — the server-side training (adapter slot / queued task) is still alive and must be released explicitly. Forward stop_training (token auth + run id; no driver session needed); failures are logged loudly (invariant: stop must not pretend completion — when the server is unreachable it must be visible in the log). Once the driver is killed the session heartbeat stops; the server's expiry reclamation is the fallback when this channel is unavailable. */
               if (task.params.mode === 'remote') {
-                const endpoint = effectiveRemoteEndpoint(task);
+                const endpoint = remoteTrainingEndpoint(task);
                 if (endpoint && task.remoteRunId) {
                   try {
                     await serverStopTraining(endpoint, task.model, task.remoteRunId);

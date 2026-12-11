@@ -454,7 +454,7 @@ export function WorkflowEditorPage() {
   const remoteSessionToken = msToken && msToken !== '***' ? msToken : '';
   const remoteModels = useRemoteModels(
     gpuSel.mode === 'remote' && (mode !== 'expo' || !!remoteSessionToken),
-    { token: remoteSessionToken, base: gpuSel.serverUrl.trim() || settings.serverBaseUrl },
+    { token: gpuSel.serverApiKey.trim() || remoteSessionToken, base: gpuSel.serverUrl.trim() || settings.serverBaseUrl },
   );
 
   /** The single conversion for resource page declarations, shared by run submit (serializeGraph) and save (graphOut) */

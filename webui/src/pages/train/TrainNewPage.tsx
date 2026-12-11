@@ -115,12 +115,14 @@ export function TrainNewPage() {
   /* Reward rule-name registry (decides whether an orm/prm entry is a rule name or a model id, i.e. whether it occupies a group) */
   const [ormRules, setOrmRules] = useState<{ orm: string[]; prm: string[] }>({ orm: [], prm: [] });
   const [submitting, setSubmitting] = useState(false);
-  /** Catalog part of the model candidates (registry + local ckpts); the remote list is merged on top */
+  /** Catalog part of the model candidates (registry + local ckpts); remote mode replaces it with the server list. */
   const [baseModelOptions, setBaseModelOptions] = useState<SearchOption[]>([]);
-  /* Expo: the models the remote twinkle-server can train sit on top of the dropdown, so a visitor
-     picks one without typing. Needs the visitor's token (sent in a header, never stored server-side). */
+  /* Remote mode is authoritative for the model picker: expo is always remote, and a normal run becomes
+     remote as soon as its mode field is selected. While the capability list loads (or if it fails), the
+     Hub picker stays empty instead of briefly offering models the server cannot train. */
+  const isRemoteMode = launch === 'expo' || params.mode === 'remote';
   const sessionToken = token && token !== '***' ? token : '';
-  const remoteListingEnabled = (launch === 'expo' || params.mode === 'remote') && (launch !== 'expo' || !!sessionToken);
+  const remoteListingEnabled = isRemoteMode && (launch !== 'expo' || !!sessionToken);
   const remoteListingToken = typeof params.server_api_key === 'string' ? params.server_api_key : sessionToken;
   const remoteListingBase = typeof params.server_base_url === 'string' ? params.server_base_url : settings.serverBaseUrl;
   const remoteModels = useRemoteModels(remoteListingEnabled, {
@@ -128,16 +130,9 @@ export function TrainNewPage() {
     base: remoteListingBase,
   });
   const modelOptions = useMemo<SearchOption[]>(() => {
-    if (!remoteModels.length) return baseModelOptions;
-    /* Twinkle Server (and expo, which trains remotely): the server's get_server_capabilities is the
-       authority - models outside its supported_models fail remotely anyway (e.g. FP8 bases), so the
-       Hub group shrinks to the supported list. Local-cache candidates stay visible under the
-       grayed-out Local tab (display only); a failed or empty listing keeps the full catalog. */
-    return [
-      ...remoteModels.map((id) => ({ value: id, group: 'hub' as const, badge: 'Base', hint: t('tn.remoteModel') })),
-      ...baseModelOptions.filter((o) => o.group === 'local'),
-    ];
-  }, [baseModelOptions, remoteModels, t]);
+    if (!isRemoteMode) return baseModelOptions;
+    return remoteModels.map((id) => ({ value: id, group: 'hub' as const, badge: 'Base', hint: t('tn.remoteModel') }));
+  }, [baseModelOptions, isRemoteMode, remoteModels, t]);
   /* Local training checkpoints: a picked one lands on model/adapters through this hook. */
   const ckptField = useCkptModelField(setModel, (path) => setParam('adapters', path));
   /* Local LoRA checkpoints, offered as --adapters candidates: "pick an adapter" is how a user says "continue training this LoRA" without knowing the flag */
@@ -420,7 +415,6 @@ export function TrainNewPage() {
   }, [launch, token, params.mode, settings.serverBaseUrl, settingsLoaded]);
 
   /* Run location drives GPU allocation: local (default) = pick local GPUs / declare card count; ray = declare count only (actual placement by the ray scheduler; local CUDA_VISIBLE_DEVICES doesn't apply); remote (Twinkle Server) = training runs on the remote server, no local GPUs to assign, whole group hidden. */
-  const isRemoteMode = params.mode === 'remote';
   /* remote trains LoRA only (the server rejects the rest on /api/train): the tuner dropdown offers LoRA
      alone and a tuner carried over from a local/ray form or a template is reset to lora */
   useEffect(() => {
@@ -590,10 +584,16 @@ export function TrainNewPage() {
       toast.error(t('tn.errModel'));
       return t('tn.errModel');
     }
-    /* Remote + a local checkpoint path: the server cannot resolve machine-local paths (real-world failure: 404 on /api/v1/model/<local-path>/healthz). The picker already grays local candidates out; this gate covers values that bypass it (template prefill, AI-filled, custom input). */
+    /* Remote + a local checkpoint path: the server cannot resolve machine-local paths (real-world failure: 404 on /api/v1/model/<local-path>/healthz). The picker hides local candidates; this gate covers values that bypass it (template prefill, AI-filled, custom input). */
     if (isRemoteMode && model.trim().startsWith('/')) {
       toast.error(t('tn.errRemoteLocalModel'));
       return t('tn.errRemoteLocalModel');
+    }
+    /* The capability list is authoritative for remote training. An empty list means it is still
+       loading or unavailable; either way, do not submit a model the server has not advertised. */
+    if (isRemoteMode && !remoteModels.includes(model.trim())) {
+      toast.error(t('tn.errRemoteModel'));
+      return t('tn.errRemoteModel');
     }
     if (!datasets.length) {
       toast.error(t('tn.errDataset'));
@@ -1037,14 +1037,11 @@ export function TrainNewPage() {
       title: t('tn.modelLabel'),
       content: (
         <FieldStack>
-          <Field label={t('tn.modelLabel')} hint={t('tn.modelHint')}>
+          <Field label={t('tn.modelLabel')} hint={isRemoteMode ? t('tn.modelRemoteHint') : t('tn.modelHint')}>
             <ModelPicker value={ckptField.selectedPath ?? model} onChange={ckptField.onChange}
-              groups={sourceModelGroups(modelOptions).map((g) => (isRemoteMode && g.id === 'local'
-                ? /* Remote training runs on the server: local checkpoint paths cannot resolve there (a submitted task fails with a 404 on the model healthz), so the whole local tab grays out with a hover explanation */
-                  { ...g, disabled: true, disabledHint: t('tn.remoteLocalHint') }
-                : g))}
+              groups={sourceModelGroups(modelOptions).filter((g) => !isRemoteMode || g.id !== 'local')}
               display={ckptField.display}
-              onEditingChange={setModelEditing} allowCustom clearable />
+              onEditingChange={setModelEditing} allowCustom={!isRemoteMode} clearable />
           </Field>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label={t('tn.tunerLabel')} hint={isRemoteMode ? t('tn.tunerRemoteHint') : t('tn.tunerHint')}>

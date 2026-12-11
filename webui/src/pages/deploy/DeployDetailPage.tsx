@@ -123,7 +123,8 @@ print(resp.choices[0].message.content)`;
   const overviewTab = (
     <>
       <div className="mb-4 flex flex-wrap gap-3">
-        <StatCell label={t('dp.serviceStatus')} value={running ? t('dp.online') : task?.status === 'FAILED' ? t('task.failed') : t('task.stopped')} />
+        {/* starting 阶段是真实的中间态:既非在线也非已停止,从原始 status(而非映射后的 task.status)区分 */}
+        <StatCell label={t('dp.serviceStatus')} value={running ? t('dp.online') : info?.status === 'starting' ? t('dp.starting') : task?.status === 'FAILED' ? t('task.failed') : t('task.stopped')} />
         <StatCell label={t('dp.engineLabel')} value={info?.engine ?? '—'} />
         <StatCell
           label="GPU"

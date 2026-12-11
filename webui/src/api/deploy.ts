@@ -102,6 +102,12 @@ export async function stopDeploy(id: string): Promise<void> {
   if (!res.ok) throw new Error(tStatic('api.stopFailed', { status: res.status }));
 }
 
+/** Delete a finished deployment's record from the list (task table entry + history index entry). Deployments leave no artifact directory (stopping already removed the model registration); refused while running/starting. */
+export async function deleteDeployRecord(id: string): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/deploy/${encodeURIComponent(id)}?purge=1`, { method: 'DELETE' });
+  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? tStatic('api.stopFailed', { status: res.status }));
+}
+
 /** Rename: only changes the display name in TrainBench; the task itself and the model registration are untouched */
 export async function renameDeploy(id: string, name: string): Promise<void> {
   const res = await fetch(`${apiBase()}/api/deploy/${encodeURIComponent(id)}`, {

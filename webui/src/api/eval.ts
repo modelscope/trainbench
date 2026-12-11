@@ -126,6 +126,12 @@ export async function stopEval(id: string): Promise<void> {
   if (!res.ok) throw new Error(tStatic('api.stopFailed', { status: res.status }));
 }
 
+/** Delete a finished eval task's record from the list (task table entry + history index entry). Result files under the run directory stay on disk; refused while running/starting. */
+export async function deleteEvalRecord(id: string): Promise<void> {
+  const res = await apiFetch(`${apiBase()}/api/eval/${encodeURIComponent(id)}?purge=1`, { method: 'DELETE' });
+  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? tStatic('api.stopFailed', { status: res.status }));
+}
+
 /** Rename: only changes the display name in TrainBench; the task itself and result files are untouched */
 export async function renameEval(id: string, name: string): Promise<void> {
   const res = await apiFetch(`${apiBase()}/api/eval/${encodeURIComponent(id)}`, {

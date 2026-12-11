@@ -15,8 +15,14 @@ export function mapTaskStatus(s: string): TaskStatus {
 
 export type TaskType = 'train' | 'eval' | 'export' | 'deploy' | 'workflow' | 'research' | 'scripts';
 
-/** Launch mode: only two kinds; whether it connects to a server is a payload attribute, not the runner's */
-export type RunnerKind = 'local' | 'ray';
+/** Launch mode of the driver process: local (in-process / torchrun), ray (Ray cluster actors), remote (single-process twinkle_client driving a twinkle server — the compute runs there). Train tasks derive it from params.mode; the other modules only run local. */
+export type RunnerKind = 'local' | 'ray' | 'remote';
+
+/** Display text for a runner kind: local goes through i18n; Ray / Twinkle Server are proper nouns shown verbatim, matching the train create form's mode option names. */
+export function runnerText(runner: RunnerKind, t: (key: 'task.metaLocal') => string): string {
+  if (runner === 'local') return t('task.metaLocal');
+  return runner === 'remote' ? 'Twinkle Server' : 'Ray';
+}
 
 export interface TaskItem {
   /** {type}-{yyyymmdd-HHMMSS}-{short_uuid}, immutable */

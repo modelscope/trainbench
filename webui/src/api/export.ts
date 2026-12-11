@@ -76,6 +76,12 @@ export async function stopExport(id: string): Promise<void> {
   if (!res.ok) throw new Error(tStatic('api.stopFailed', { status: res.status }));
 }
 
+/** Delete a finished export task's record from the list (task table entry + history index entry). Exported weight directories stay on disk; refused while running. */
+export async function deleteExportRecord(id: string): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/export/${encodeURIComponent(id)}?purge=1`, { method: 'DELETE' });
+  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? tStatic('api.stopFailed', { status: res.status }));
+}
+
 /** Rename: only changes the display name in TrainBench; the task itself and artifacts are untouched */
 export async function renameExport(id: string, name: string): Promise<void> {
   const res = await fetch(`${apiBase()}/api/export/${encodeURIComponent(id)}`, {

@@ -125,7 +125,7 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
   /* Token status (PAT lives in global settings; clicking the row opens settings) */
   const { settings, update } = useSettings();
 
-  /* The window titlebar is gone: its shell-level actions (collapse, theme cycle, docs) live in the sidebar footer. Theme cycles light → dark → system, the icon shows the current state. */
+  /* The window titlebar is gone: shell-level actions live in the sidebar — collapse (expanded) / expand (collapsed) sit in the brand corner at the top, theme cycle and docs stay in the footer. Theme cycles light → dark → system, the icon shows the current state. */
   const nextTheme = settings.theme === 'light' ? 'dark' : settings.theme === 'dark' ? 'system' : 'light';
   const ThemeIcon = settings.theme === 'light' ? Sun : settings.theme === 'dark' ? Moon : Monitor;
   const docsUrl = `https://modelscope.github.io/ms-swift-space/${locale}/docs/latest/get-started/quick-start/`;
@@ -166,21 +166,34 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
       className="bg-sidebar border-sidebar-border flex h-full shrink-0 flex-col overflow-hidden border-r transition-[width] duration-200"
       style={{ width: collapsed ? 60 : 240 }}
     >
-      {/* Brand area: logo + wordmark (no dropdown), borderless icons pinned to the right */}
+      {/* Brand area: logo + wordmark (no dropdown), borderless icons pinned to the right. Collapsed: the
+          expand affordance lives right under the logo (NOT in the footer) — after collapsing, the eye lands
+          on the brand corner first, so the way back is where the collapse button was. The strip is NOT
+          height-crammed: auto height + vertical padding leaves breathing room around the logo and pushes
+          the first nav row (the plus icon) down a little, so it does not sit flush against the brand. */}
       <div
         className={cn(
-          'flex h-[46px] shrink-0 items-center gap-1.5',
-          collapsed ? 'px-4' : 'pr-3 pl-3.5',
+          'flex shrink-0 items-center gap-1.5',
+          collapsed ? 'h-auto flex-col gap-1 px-4 py-2.5' : 'h-[46px] pr-3 pl-3.5',
         )}
       >
         {collapsed ? (
-          /* Brand mark doubles as the home link: home is /chat (index and 404 fallback agree) */
-          <Link
-            to="/chat"
-            className="transition-opacity hover:opacity-75"
-          >
-            <img src="/logo.png" alt="TrainBench" className="h-5 w-5" />
-          </Link>
+          <>
+            {/* Brand mark doubles as the home link: home is /chat (index and 404 fallback agree) */}
+            <Link
+              to="/chat"
+              className="transition-opacity hover:opacity-75"
+            >
+              <img src="/logo.png" alt="TrainBench" className="h-5 w-5" />
+            </Link>
+            <ChromeIconButton
+              icon={<PanelLeftOpen size={13} />}
+              label={t('titlebar.expandSidebar')}
+              onClick={onToggle}
+              side="right"
+              size={24}
+            />
+          </>
         ) : (
           <>
             <Link
@@ -229,7 +242,9 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
           <div className="mb-1">{renderModule(MODULES.chat)}</div>
         )}
         {NAV_GROUPS.map((group) => (
-          <div key={group[0]} className={collapsed ? 'mt-4' : undefined}>
+          /* Collapsed: mt-1 makes every icon-to-icon center distance uniform (44px: brand→plus, plus→first
+              module, module groups alike); mt-4 used to leave the plus icon with far more space below than above */
+          <div key={group[0]} className={collapsed ? 'mt-1' : undefined}>
             {group.filter((k) => features.modules.includes(k)).map((k) => renderModule(MODULES[k]))}
           </div>
         ))}
@@ -269,7 +284,7 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
         )}
       </div>
 
-      {/* Bottom: ModelScope token status row (click goes to the token group in settings via the #ms-token anchor; the demo-mode token lives only in this browser session's memory, local mode stores it in the local settings file); gear opens settings, pinned bottom-right. */}
+      {/* Bottom: ModelScope token status row (click goes to the token group in settings via the #ms-token anchor; the demo-mode token lives only in this browser session's memory, local mode stores it in the local settings file); gear opens settings, pinned bottom-right. Expand/collapse do NOT live here: both directions are in the brand corner at the top. */}
       <div className="border-sidebar-border shrink-0 border-t p-2">
         {tokenRow(collapsed, Boolean(settings.msToken), () => navigate('/settings#ms-token'), t)}
 
@@ -279,14 +294,6 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
             collapsed ? 'flex-col justify-center px-0 pt-1' : 'h-[34px] justify-end px-[11px]',
           )}
         >
-          {collapsed && (
-            <ChromeIconButton
-              icon={<PanelLeftOpen size={13} />}
-              label={t('titlebar.expandSidebar')}
-              onClick={onToggle}
-              side="right"
-            />
-          )}
           <ChromeIconButton
             icon={<ThemeIcon size={13} />}
             label={t(`theme.${settings.theme}` as MessageKey)}

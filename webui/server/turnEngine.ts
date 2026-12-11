@@ -163,6 +163,8 @@ interface ApprovalsFile {
 const EXPO_HIDDEN_TOOLS = new Set(['shell', 'write_file', 'edit_file', 'run_script']);
 /* Research tools the exhibition mode leaves out: they deploy or export weights on the shared machine, or install a script component that can only be run by the (also removed) run_script */
 const EXPO_HIDDEN_RESEARCH_TOOLS = new Set(['deploy_checkpoint', 'export_checkpoint', 'install_challenger']);
+/* Per-session Auto Research round cap in exhibition mode: budget.maxIterations is clamped to this and start_train refuses further rounds. The remote twinkle-server is fair-use, so one visitor's automated loop cannot occupy it indefinitely; a visitor can raise the budget on the record up to this cap. */
+export const EXPO_RESEARCH_MAX_ROUNDS = 5;
 
 /* Exhibition-mode boundaries, injected into every turn: the runtime machine is shared, so nothing runs or is written on it, training goes to the remote twinkle-server and scoring goes through the same gateway. Without this the model promises script-based scoring or data generation that no longer exists. */
 const EXPO_LIMITS = [
@@ -171,6 +173,7 @@ const EXPO_LIMITS = [
   '- Training runs on the remote twinkle-server only: start_train must pass remote=true (LoRA on a resident base model), and datasets must be hub ids - a local path on this machine belongs to someone else and is rejected.',
   '- Scoring runs on the same remote gateway: the metric must be an evalscope benchmark from the registry (metric_kind=evalscope). Custom scoring (metric_kind=custom) is unavailable because it needs a scoring script, and evaluation timing must be checkpoint.',
   '- Data preparation by script is unavailable: iterations can only differ in training knobs, the hub dataset and the base model. Say this plainly instead of promising a data-generation step.',
+  `- Auto Research budget: at most ${EXPO_RESEARCH_MAX_ROUNDS} training rounds per session (start_train refuses further rounds and a round in flight). When the budget is spent, settle with update_research (escalated) and summarize; the visitor can raise the budget on the record to continue.`,
   '- Wrap-up: report the remote checkpoint URI (twinkle://...) and the per-round scores; deployment and export are not available here.',
 ].join('\n');
 
@@ -196,7 +199,7 @@ function buildTools(
       out.push(...(expo ? ws.filter((tool) => !EXPO_HIDDEN_TOOLS.has(tool.schema.function.name)) : ws));
     }
     else if (name === 'research') {
-      const rs = researchTools(conv, bucket);
+      const rs = researchTools(conv, bucket, expo);
       out.push(...(expo ? rs.filter((tool) => !EXPO_HIDDEN_RESEARCH_TOOLS.has(tool.schema.function.name)) : rs));
     }
     else if (name === 'web') out.push(webSearchTool());

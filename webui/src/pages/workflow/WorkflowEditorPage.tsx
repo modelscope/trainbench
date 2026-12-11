@@ -1304,7 +1304,7 @@ export function WorkflowEditorPage() {
                 </button>
               </div>
               <p className="text-muted-foreground mt-1 text-xs leading-5">
-                {t('wf.globalConfigHint')}
+                {t(mode === 'expo' ? 'wf.globalConfigHintExpo' : 'wf.globalConfigHint')}
               </p>
               <div className="mt-2">
                 {/* Exhibition-mode tier lock: the local GPU tier picker is hidden (converging effect + server-side guard).

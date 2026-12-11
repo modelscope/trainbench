@@ -7,7 +7,7 @@ import { setFlowsExpoMode } from '@/api/flows';
 import { setSessionToken } from '@/api/base';
 
 /** Global preferences persisted machine-side (~/.trainbench/trainbench-settings.json) via /api/settings; writes are optimistic (local change, debounced POST, no rollback).
- * Expo mode exception: state lives in the tab's sessionStorage and no POST is ever sent (the server also 403s POST). */
+ * Expo mode exception: state lives in the tab's sessionStorage and no POST is ever sent (the server also 403s POST); credentials and the visitor's endpoint override never enter that copy, so a refresh falls back to their defaults. */
 
 /** Sampling params sent with every chat request, and the context budget of the chat history */
 /** Context budget of the chat history, in tokens. Rolling summary and in-turn truncation judge by it; it must not exceed the real window of the chosen model. The two small tiers exist for models with a short window: the default (100K) already exceeds them, and their long conversations would otherwise be rejected by the upstream on every turn without ever triggering compression */
@@ -31,7 +31,7 @@ export interface Settings {
   tipsEnabled: boolean;
   /** Example prompts under the home-page input: a click fills the input and switches Auto Research on */
   showHeroCases: boolean;
-  /** UI language (i18n: zh/en, default zh) */
+  /** UI language (i18n: zh/en, default en) */
   locale: UiLocale;
   /** UI theme: light / dark / system (default system) */
   theme: UiTheme;
@@ -62,7 +62,7 @@ export interface Settings {
 export const DEFAULTS: Settings = {
   tipsEnabled: true,
   showHeroCases: true,
-  locale: 'zh',
+  locale: 'en',
   theme: 'system',
   colorSchemes: defaultColorSchemes(),
   aiConfirmBeforeApply: true,
@@ -77,20 +77,22 @@ export const DEFAULTS: Settings = {
   hub: 'ms',
 };
 
-/** Expo mode copy of the settings: the tab's sessionStorage, so a refresh keeps them and closing the tab drops them */
+/** Expo mode copy of the settings: the tab's sessionStorage, so a refresh keeps them and closing the tab drops them. Credentials and the visitor's endpoint override are not part of the copy (stripped on write): exhibition settings must fall back to defaults on refresh — the endpoint re-resolves to the deployment default */
 const EXPO_STORAGE_KEY = 'trainbench-expo-settings';
 
 /** Legacy localStorage key: for migration only (read once and discarded, machine side becomes the single source of truth) */
 const LEGACY_STORAGE_KEY = 'swift-webui.settings.v1';
 
-/** GET /api/mode payload: launch mode + deployment default twinkle-server endpoint (TRAINBENCH_SERVER_BASE_URL, '' when unset) */
+/** GET /api/mode payload: launch mode + deployment default twinkle-server endpoint (TRAINBENCH_SERVER_BASE_URL, '' when unset) + deployment default UI language (TRAINBENCH_LANGUAGE, 'en' when unset/unparseable) */
 interface BootInfo {
   mode: 'normal' | 'expo';
   serverBaseUrl: string;
+  locale: UiLocale;
 }
 
-/** The server file may hold partial fields (old versions/hand-written): merge layer by layer + dangling bindings fall back */
-function mergeSaved(saved: unknown): Settings {
+/** The server file may hold partial fields (old versions/hand-written): merge layer by layer + dangling bindings fall back.
+    localeDefault: the deployment default (TRAINBENCH_LANGUAGE via GET /api/mode) used when the copy carries no explicit locale — an explicit 'zh'/'en' always wins. */
+function mergeSaved(saved: unknown, localeDefault: UiLocale = 'en'): Settings {
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return DEFAULTS;
   const s = saved as Partial<Settings>;
   /* Old copies may still carry the retired maxTokens / thinking fields: only the current three are read */
@@ -112,8 +114,8 @@ function mergeSaved(saved: unknown): Settings {
   if (!systemPrompts.prompts.some((p) => p.id === systemPrompts.researchId)) {
     systemPrompts = { ...systemPrompts, researchId: systemPrompts.prompts[0].id };
   }
-  /* Enum fields are sanitized separately (old files may lack them / hand-written files may have invalid values) */
-  const locale: UiLocale = s.locale === 'en' ? 'en' : 'zh';
+  /* Enum fields are sanitized separately (old files may lack them / hand-written files may have invalid values). An explicit 'zh'/'en' wins; missing/invalid falls to the deployment default */
+  const locale: UiLocale = s.locale === 'zh' || s.locale === 'en' ? s.locale : localeDefault;
   const theme: UiTheme =
     s.theme === 'light' || s.theme === 'dark' || s.theme === 'system' ? s.theme : 'system';
   const hub: HubMode = s.hub === 'hf' ? 'hf' : 'ms';
@@ -164,7 +166,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      let next: BootInfo = { mode: 'normal', serverBaseUrl: '' };
+      let next: BootInfo = { mode: 'normal', serverBaseUrl: '', locale: 'en' };
       try {
         const res = await fetch('/api/mode');
         if (res.ok) {
@@ -172,6 +174,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
           next = {
             mode: body.mode === 'expo' ? 'expo' : 'normal',
             serverBaseUrl: typeof body.serverBaseUrl === 'string' ? body.serverBaseUrl : '',
+            locale: body.locale === 'zh' ? 'zh' : 'en',
           };
         }
       } catch {
@@ -192,14 +195,15 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     /* Don't fetch before mode is probed—reading the machine-side file as normal under expo would bring shared config into the session */
     const deploymentDefault = boot.serverBaseUrl;
     if (boot.mode === 'expo') {
-      /* The tab's sessionStorage: a refresh keeps the visitor's settings, closing the tab drops them */
+      /* The tab's sessionStorage (credentials + endpoint override stripped): a refresh keeps the visitor's preferences but drops the token and any hand-set server address — both must be re-entered / re-resolve to the deployment default */
       let next = DEFAULTS;
       try {
         const raw = sessionStorage.getItem(EXPO_STORAGE_KEY);
-        if (raw) next = mergeSaved(JSON.parse(raw));
+        if (raw) next = mergeSaved(JSON.parse(raw), boot.locale);
       } catch {
         /* Corrupt/unusable session copy: use the defaults */
       }
+      if (next === DEFAULTS) next = { ...DEFAULTS, locale: boot.locale };
       setSettings(withServerBaseDefault(next, deploymentDefault));
       setLoaded(true);
       return;
@@ -209,12 +213,12 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`status ${r.status}`))))
       .then((saved: unknown) => {
         if (cancelled) return;
-        let next = mergeSaved(saved);
+        let next = mergeSaved(saved, boot.locale);
         const hasFile = saved && typeof saved === 'object' && Object.keys(saved).length > 0;
         if (!hasFile) {
           try {
             const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
-            if (legacy) next = mergeSaved({ ...JSON.parse(legacy) });
+            if (legacy) next = mergeSaved({ ...JSON.parse(legacy) }, boot.locale);
           } catch {
             /* Corrupt/unusable legacy data: use the defaults */
           }
@@ -224,7 +228,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       })
       .catch(() => {
         /* Server unreachable: run with defaults first; this session's changes are POSTed after recovery */
-        setSettings(withServerBaseDefault(DEFAULTS, deploymentDefault));
+        setSettings(withServerBaseDefault({ ...DEFAULTS, locale: boot.locale }, deploymentDefault));
         setLoaded(true);
       });
     return () => {
@@ -232,11 +236,11 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     };
   }, [boot]);
 
-  /* Expo write-back: the tab's sessionStorage only, never the machine-side file */
+  /* Expo write-back: the tab's sessionStorage only, never the machine-side file. Credentials and the visitor's endpoint override are stripped so the stored copy never holds them: a refresh falls back to their defaults — the token is re-entered, the server address re-resolves to the deployment default (withServerBaseDefault on load) */
   useEffect(() => {
     if (!loaded || mode !== 'expo') return;
     try {
-      sessionStorage.setItem(EXPO_STORAGE_KEY, JSON.stringify(settings));
+      sessionStorage.setItem(EXPO_STORAGE_KEY, JSON.stringify({ ...settings, msToken: '', hfToken: '', serverApiKey: null, serverBaseUrl: null }));
     } catch {
       /* Storage full or blocked: the settings stay in memory for this page lifetime */
     }
@@ -272,9 +276,9 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
-  /* Restore defaults (including the prompt library back to presets); the deployment default endpoint is a default too, so it comes back with them */
+  /* Restore defaults (including the prompt library back to presets); the deployment defaults (endpoint, locale) are defaults too, so they come back with them */
   const reset = useCallback(
-    () => setSettings(withServerBaseDefault({ ...DEFAULTS, colorSchemes: defaultColorSchemes() }, boot?.serverBaseUrl ?? '')),
+    () => setSettings(withServerBaseDefault({ ...DEFAULTS, locale: boot?.locale ?? 'en', colorSchemes: defaultColorSchemes() }, boot?.serverBaseUrl ?? '')),
     [boot],
   );
   const dismissTips = useCallback(() => setTipsDismissed(true), []);

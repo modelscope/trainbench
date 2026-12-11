@@ -129,11 +129,13 @@ export function TrainNewPage() {
   });
   const modelOptions = useMemo<SearchOption[]>(() => {
     if (!remoteModels.length) return baseModelOptions;
-    /* Remote models first; the same id further down the catalog list is dropped */
-    const remote = new Set(remoteModels);
+    /* Twinkle Server (and expo, which trains remotely): the server's get_server_capabilities is the
+       authority - models outside its supported_models fail remotely anyway (e.g. FP8 bases), so the
+       Hub group shrinks to the supported list. Local-cache candidates stay visible under the
+       grayed-out Local tab (display only); a failed or empty listing keeps the full catalog. */
     return [
       ...remoteModels.map((id) => ({ value: id, group: 'hub' as const, badge: 'Base', hint: t('tn.remoteModel') })),
-      ...baseModelOptions.filter((o) => !remote.has(o.value)),
+      ...baseModelOptions.filter((o) => o.group === 'local'),
     ];
   }, [baseModelOptions, remoteModels, t]);
   /* Local training checkpoints: a picked one lands on model/adapters through this hook. */

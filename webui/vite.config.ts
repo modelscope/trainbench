@@ -14,7 +14,7 @@ import { createInterface } from 'node:readline';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { connect, createServer, isIP } from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
-import { createTurnEngine, type TurnEngineHandle } from './server/turnEngine';
+import { createTurnEngine, EXPO_RESEARCH_MAX_ROUNDS, type TurnEngineHandle } from './server/turnEngine';
 import { currentVisitorKey } from './server/visitorContext';
 import { composeWakeupMessage, composeScriptWakeupMessage } from './src/agent/wakeup';
 import type { ChatMessage } from './src/api/models';
@@ -139,7 +139,7 @@ function loadTrainbenchSettings(): TrainbenchSettingsFile {
     previously task-log lines were Chinese-only by design). Lines already written to a log stay in the language
     of their moment: they are records, not live UI. */
 function errMsg(zh: string, en: string): string {
-  return (loadTrainbenchSettings() as { locale?: string }).locale === 'en' ? en : zh;
+  return (loadTrainbenchSettings() as { locale?: string }).locale === 'zh' ? zh : en;
 }
 
 function saveTrainbenchSettings(next: Record<string, unknown>): void {
@@ -151,6 +151,11 @@ function saveTrainbenchSettings(next: Record<string, unknown>): void {
 /* Launch mode: TRAINBENCH_MODE=expo enables expo mode (multiple users sharing one host: the ModelScope access token stays in browser session memory, the training lock is remote, machine-side config is read-only). Default normal: single user, token stored in the local settings file. Only the env at startup is honored. */
 function launchMode(): 'normal' | 'expo' {
   return process.env.TRAINBENCH_MODE === 'expo' ? 'expo' : 'normal';
+}
+
+/* Deployment default for the UI language: TRAINBENCH_LANGUAGE=zh makes fresh sessions open in Chinese. It is a default, not a lock — an explicit choice made in settings (persisted machine-side or in the expo session) always wins; anything unset/unparseable falls back to en. */
+function launchLocale(): 'zh' | 'en' {
+  return (process.env.TRAINBENCH_LANGUAGE ?? '').trim().toLowerCase() === 'zh' ? 'zh' : 'en';
 }
 
 /* Hub source for model/dataset downloads and the skill catalog. Priority: TRAINBENCH_HUB (explicit TrainBench override) > USE_HF (swift's execution-layer variable, passed through by spawnEnv, so TrainBench must read it too; strtobool semantics, both true and false values count as locked) > settings toggle > modelscope. spawn env, skill groups and catalog ids all read hubMode() live, so toggling takes effect without restart. */
@@ -4488,7 +4493,7 @@ function swiftApiPlugin(): Plugin {
           const n = (loadTrainbenchSettings() as { chatDefaults?: { contextLength?: unknown } }).chatDefaults?.contextLength;
           return typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : 100_000;
         },
-        uiLocale: () => ((loadTrainbenchSettings() as { locale?: string }).locale === 'en' ? 'en' : 'zh'),
+        uiLocale: () => ((loadTrainbenchSettings() as { locale?: string }).locale === 'zh' ? 'zh' : 'en'),
         readExperimentsHead: () => {
           try {
             return readFileSync(join(workspaceRoot(), 'EXPERIMENTS.md'), 'utf-8').split('\n').slice(0, 60).join('\n');
@@ -5547,11 +5552,11 @@ function swiftApiPlugin(): Plugin {
         }
       });
 
-      /* Launch mode: GET /api/mode -> { mode, serverBaseUrl }. The frontend reads it once at boot to decide the demo form and
-         to prefill the settings page's twinkle-server address with the deployment default (TRAINBENCH_SERVER_BASE_URL, '' when unset). Note the mount path is a string prefix of /api/models ('mode' + 'ls'), so it must be registered after /api/models - all branches there terminate the response, so the ordering here does not intercept. */
+      /* Launch mode: GET /api/mode -> { mode, serverBaseUrl, locale }. The frontend reads it once at boot to decide the demo form,
+         to prefill the settings page's twinkle-server address with the deployment default (TRAINBENCH_SERVER_BASE_URL, '' when unset), and to seed the UI language default (TRAINBENCH_LANGUAGE). Note the mount path is a string prefix of /api/models ('mode' + 'ls'), so it must be registered after /api/models - all branches there terminate the response, so the ordering here does not intercept. */
       server.middlewares.use('/api/mode', (_req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ mode: launchMode(), serverBaseUrl: serverBaseEnv() }));
+        res.end(JSON.stringify({ mode: launchMode(), serverBaseUrl: serverBaseEnv(), locale: launchLocale() }));
       });
 
       /* Hub source and lock state: GET /api/hub -> { hub, locked }. locked = TRAINBENCH_HUB was set at startup - integrated deployments pin the hub in the environment, and the settings page disables the toggle accordingly (changes would be overridden by env; better to state it than let the user edit in vain). */
@@ -6656,8 +6661,8 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
                 res.end(
                   JSON.stringify({
                     error: !endpoint
-                      ? 'remote 训练未配置 server 端点（任务级参数或全局偏好）'
-                      : 'server run id 尚未回显（训练还在启动或 adapter 未创建），无 checkpoint 可清理',
+                      ? tStatic('api.srvRemoteEndpointMissing')
+                      : tStatic('api.srvServerCheckpointNoRunId'),
                   }),
                 );
                 return;
@@ -7449,6 +7454,9 @@ if (req.method === 'POST' && !seg0) {
             const direction = plan.direction === 'lower' ? 'lower' : 'higher';
             const threshold = Number(plan.threshold);
             const maxIterations = Number(budget.maxIterations);
+            /* Exhibition cap: a visitor-driven loop occupies the shared twinkle-server round after round, so the requested budget is clamped to EXPO_RESEARCH_MAX_ROUNDS */
+            const rawMax = Number.isInteger(maxIterations) && maxIterations > 0 ? maxIterations : 3;
+            const budgetMax = launchMode() === 'expo' ? Math.min(rawMax, EXPO_RESEARCH_MAX_ROUNDS) : rawMax;
             const id = `research-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
             const session: ResearchSession = {
               id,
@@ -7472,7 +7480,7 @@ if (req.method === 'POST' && !seg0) {
                 threshold,
                 direction,
               },
-              budget: { maxIterations: Number.isInteger(maxIterations) && maxIterations > 0 ? maxIterations : 3 },
+              budget: { maxIterations: budgetMax },
               status: 'preparing',
               iterations: [],
               events: [],
@@ -7531,7 +7539,9 @@ if (req.method === 'POST' && !seg0) {
               if (typeof body.status === 'string' && STATUSES.has(body.status)) s.status = body.status as ResearchSession['status'];
               if (body.budget && typeof body.budget === 'object') {
                 const n = Number((body.budget as Record<string, unknown>).maxIterations);
-                if (Number.isInteger(n) && n > 0) s.budget.maxIterations = n;
+                if (Number.isInteger(n) && n > 0)
+                  /* Same exhibition cap as create: raising the budget to continue stays possible, up to EXPO_RESEARCH_MAX_ROUNDS */
+                  s.budget.maxIterations = launchMode() === 'expo' ? Math.min(n, EXPO_RESEARCH_MAX_ROUNDS) : n;
               }
               if (Array.isArray(body.iterations)) {
                 s.iterations = body.iterations

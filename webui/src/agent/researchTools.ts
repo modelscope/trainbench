@@ -42,7 +42,7 @@ export const RESEARCH_GUIDE = [
 ].join('\n');
 
 /** Research toolset (mounted by the home page in Auto Research mode; conv/model come from the current conversation and selected model column) */
-export function researchTools(conv: string, model: string): AgentTool[] {
+export function researchTools(conv: string, model: string, expo = false): AgentTool[] {
   const str = (v: unknown): string => String(v ?? '').trim();
 
   const create = defineTool(
@@ -391,6 +391,24 @@ metric_name: {
       try {
         const sessionId = str(args.session_id);
         const session = await getResearch(sessionId);
+        /* Exhibition hard gate: the shared twinkle-server is fair-use, so no further round starts once
+           the budget is spent, a round is still in flight, or the session is settled (done/stopped) -
+           whatever the model passes. Raising the budget on the record re-opens start_train. */
+        const inflight = session.status === 'training' || session.status === 'evaluating';
+        const budgetSpent = session.iterations.length >= session.budget.maxIterations;
+        if (expo && (inflight || budgetSpent || session.status === 'done' || session.status === 'stopped')) {
+          const reason = inflight
+            ? `a round is still in flight (session status: ${session.status}; wait for its completion event)`
+            : budgetSpent
+              ? `the budget is spent (${session.iterations.length}/${session.budget.maxIterations} rounds)`
+              : `the session is settled (${session.status})`;
+          return (
+            `start_train refused in exhibition mode: ${reason}. ` +
+            (budgetSpent
+              ? 'Settle with update_research (escalated) and summarize the per-round scores for the visitor; the visitor can raise the budget on the record to continue.'
+              : 'Let the loop settle before starting anything else.')
+          );
+        }
         const tc = session.trainConfig;
         /* Strip owned keys after merging snapshot + call args: the executor composes these flags itself, so params carrying them yields duplicated argv */
         const params: Record<string, string | number | boolean> = {};

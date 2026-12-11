@@ -8745,8 +8745,28 @@ function clientMayConnect(req: IncomingMessage): boolean {
   return address === '::1' || address.startsWith('127.') || allowedClientIps.has(address);
 }
 
+const isExpo = launchMode() === 'expo';
+
+/* Expo is a deployed read-only UI, not a development session. Reverse proxies used by HF/ModelScope
+ * Spaces drop idle WebSockets; Vite treats that abnormal close as a server restart and reloads the page.
+ * Do not inject its HMR client at all (ws=false alone only leaves connection errors in the console).
+ * TrainBench's live conversation stream uses HTTP SSE and does not depend on Vite HMR. */
+function expoStaticClientPlugin(): Plugin {
+  return {
+    name: 'trainbench:expo-static-client',
+    transformIndexHtml: {
+      order: 'post',
+      handler(html) {
+        return isExpo
+          ? html.replace(/\s*<script\b[^>]*\bsrc=["']\/@vite\/client["'][^>]*><\/script>/g, '')
+          : html;
+      },
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), swiftApiPlugin()],
+  plugins: [react(), tailwindcss(), swiftApiPlugin(), expoStaticClientPlugin()],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
@@ -8757,13 +8777,23 @@ export default defineConfig({
     port: 5180,
     strictPort: false,
     allowedHosts: anyoneMayConnect ? true : extraAllowedHosts,
-    // fs.inotify.max_user_watches is only 8192 on this machine and already used up by large-repo indexers,
-    // so inotify would crash with ENOSPC. TrainBench has few files of its own; polling is more robust.
-    watch: {
-      usePolling: true,
-      interval: 400,
-      /* Temp artifacts dropped by swift.dev in cwd (two forms: swift.dev.model.loader.base and an mmap-held .efc_..._swift.dev.model.loader.base variant with a random prefix): the root cause is fixed at task spawn's cwd, but legacy tasks started before the cwd change and adopted orphan deployments still write such files periodically with the TrainBench root as cwd, and the polling watch would treat them as source changes and trigger a full page reload (periodic white-screen flicker). Use a regex rather than a glob: the variant file starts with a dot and glob * does not match dotfiles by default. Source lives under src/, so a path containing 'swift.dev.' can only be this kind of artifact — no false positives. */
-      ignored: ['**/node_modules/**', '**/dist/**', '**/.git/**', /swift\.dev\./],
-    },
+    ...(isExpo
+      ? {
+          // Deployed expo instances never edit source through the browser. Avoid both proxy-disconnect
+          // reloads and full reloads from runtime artifacts written outside the source tree.
+          hmr: false,
+          ws: false,
+          watch: null,
+        }
+      : {
+          // fs.inotify.max_user_watches is only 8192 on this machine and already used up by large-repo indexers,
+          // so inotify would crash with ENOSPC. TrainBench has few files of its own; polling is more robust.
+          watch: {
+            usePolling: true,
+            interval: 400,
+            /* Temp artifacts dropped by swift.dev in cwd (two forms: swift.dev.model.loader.base and an mmap-held .efc_..._swift.dev.model.loader.base variant with a random prefix): the root cause is fixed at task spawn's cwd, but legacy tasks started before the cwd change and adopted orphan deployments still write such files periodically with the TrainBench root as cwd, and the polling watch would treat them as source changes and trigger a full page reload (periodic white-screen flicker). Use a regex rather than a glob: the variant file starts with a dot and glob * does not match dotfiles by default. Source lives under src/, so a path containing 'swift.dev.' can only be this kind of artifact — no false positives. */
+            ignored: ['**/node_modules/**', '**/dist/**', '**/.git/**', /swift\.dev\./],
+          },
+        }),
   },
 });

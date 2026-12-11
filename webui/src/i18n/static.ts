@@ -16,8 +16,8 @@ export const LOCALES: ReadonlyArray<{ value: Locale; label: string; short: strin
 /** Locale tables: missing en falls back to the zh source (shared by index.tsx t() and tStatic) */
 export const TABLES: Record<Locale, Partial<Record<MessageKey, string>>> = { zh, en };
 
-/* Locale mirror outside the component tree: synced when LocaleProvider renders, for plain modules such as the api layer. Requests are only sent after the Provider mounts, so the mirror is always initialized; synced during render rather than in an effect so requests fired within the first frame also get the right locale. Nobody syncs it on the node side, so it stays zh — headless turn message text is zh anyway. */
-let currentLocale: Locale = 'zh';
+/* Locale mirror outside the component tree: synced when LocaleProvider renders, for plain modules such as the api layer. Requests are only sent after the Provider mounts, so the mirror is always initialized; synced during render rather than in an effect so requests fired within the first frame also get the right locale. On the node side the turn engine re-syncs it per turn (opts.uiLocale ?? deps.uiLocale()); until the first sync it holds the product default. */
+let currentLocale: Locale = 'en';
 
 /** Used by LocaleProvider to sync the locale mirror */
 export function setCurrentLocale(l: Locale): void {

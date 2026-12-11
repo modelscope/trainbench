@@ -7,7 +7,7 @@ import { setFlowsExpoMode } from '@/api/flows';
 import { setSessionToken } from '@/api/base';
 
 /** Global preferences persisted machine-side (~/.trainbench/trainbench-settings.json) via /api/settings; writes are optimistic (local change, debounced POST, no rollback).
- * Expo mode exception: state lives in the tab's sessionStorage and no POST is ever sent (the server also 403s POST). */
+ * Expo mode exception: state lives in the tab's sessionStorage and no POST is ever sent (the server also 403s POST); credentials and the visitor's endpoint override never enter that copy, so a refresh falls back to their defaults. */
 
 /** Sampling params sent with every chat request, and the context budget of the chat history */
 /** Context budget of the chat history, in tokens. Rolling summary and in-turn truncation judge by it; it must not exceed the real window of the chosen model. The two small tiers exist for models with a short window: the default (100K) already exceeds them, and their long conversations would otherwise be rejected by the upstream on every turn without ever triggering compression */
@@ -31,7 +31,7 @@ export interface Settings {
   tipsEnabled: boolean;
   /** Example prompts under the home-page input: a click fills the input and switches Auto Research on */
   showHeroCases: boolean;
-  /** UI language (i18n: zh/en, default zh) */
+  /** UI language (i18n: zh/en, default en) */
   locale: UiLocale;
   /** UI theme: light / dark / system (default system) */
   theme: UiTheme;
@@ -62,7 +62,7 @@ export interface Settings {
 export const DEFAULTS: Settings = {
   tipsEnabled: true,
   showHeroCases: true,
-  locale: 'zh',
+  locale: 'en',
   theme: 'system',
   colorSchemes: defaultColorSchemes(),
   aiConfirmBeforeApply: true,
@@ -77,7 +77,7 @@ export const DEFAULTS: Settings = {
   hub: 'ms',
 };
 
-/** Expo mode copy of the settings: the tab's sessionStorage, so a refresh keeps them and closing the tab drops them */
+/** Expo mode copy of the settings: the tab's sessionStorage, so a refresh keeps them and closing the tab drops them. Credentials and the visitor's endpoint override are not part of the copy (stripped on write): exhibition settings must fall back to defaults on refresh — the endpoint re-resolves to the deployment default */
 const EXPO_STORAGE_KEY = 'trainbench-expo-settings';
 
 /** Legacy localStorage key: for migration only (read once and discarded, machine side becomes the single source of truth) */
@@ -112,8 +112,8 @@ function mergeSaved(saved: unknown): Settings {
   if (!systemPrompts.prompts.some((p) => p.id === systemPrompts.researchId)) {
     systemPrompts = { ...systemPrompts, researchId: systemPrompts.prompts[0].id };
   }
-  /* Enum fields are sanitized separately (old files may lack them / hand-written files may have invalid values) */
-  const locale: UiLocale = s.locale === 'en' ? 'en' : 'zh';
+  /* Enum fields are sanitized separately (old files may lack them / hand-written files may have invalid values). Only an explicit 'zh' keeps Chinese; missing/invalid falls to the product default 'en' */
+  const locale: UiLocale = s.locale === 'zh' ? 'zh' : 'en';
   const theme: UiTheme =
     s.theme === 'light' || s.theme === 'dark' || s.theme === 'system' ? s.theme : 'system';
   const hub: HubMode = s.hub === 'hf' ? 'hf' : 'ms';
@@ -192,7 +192,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     /* Don't fetch before mode is probed—reading the machine-side file as normal under expo would bring shared config into the session */
     const deploymentDefault = boot.serverBaseUrl;
     if (boot.mode === 'expo') {
-      /* The tab's sessionStorage: a refresh keeps the visitor's settings, closing the tab drops them */
+      /* The tab's sessionStorage (credentials + endpoint override stripped): a refresh keeps the visitor's preferences but drops the token and any hand-set server address — both must be re-entered / re-resolve to the deployment default */
       let next = DEFAULTS;
       try {
         const raw = sessionStorage.getItem(EXPO_STORAGE_KEY);
@@ -232,11 +232,11 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     };
   }, [boot]);
 
-  /* Expo write-back: the tab's sessionStorage only, never the machine-side file */
+  /* Expo write-back: the tab's sessionStorage only, never the machine-side file. Credentials and the visitor's endpoint override are stripped so the stored copy never holds them: a refresh falls back to their defaults — the token is re-entered, the server address re-resolves to the deployment default (withServerBaseDefault on load) */
   useEffect(() => {
     if (!loaded || mode !== 'expo') return;
     try {
-      sessionStorage.setItem(EXPO_STORAGE_KEY, JSON.stringify(settings));
+      sessionStorage.setItem(EXPO_STORAGE_KEY, JSON.stringify({ ...settings, msToken: '', hfToken: '', serverApiKey: null, serverBaseUrl: null }));
     } catch {
       /* Storage full or blocked: the settings stay in memory for this page lifetime */
     }

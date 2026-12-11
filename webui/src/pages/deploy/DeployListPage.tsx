@@ -6,7 +6,7 @@ import { MODULES } from '@/theme/modules';
 import { PageAssistant } from '@/components/PageAssistant';
 import { useSettings } from '@/settings/SettingsContext';
 import { mapTaskStatus, type TaskItem } from '@/mock/types';
-import { listDeploys, renameDeploy, stopDeploy, type DeployTaskInfo } from '@/api/deploy';
+import { deleteDeployRecord, listDeploys, renameDeploy, stopDeploy, type DeployTaskInfo } from '@/api/deploy';
 import { useT } from '@/i18n';
 
 /** Backend deployment status -> list page task status; starting also counts as running */
@@ -65,6 +65,12 @@ export function DeployListPage() {
             await new Promise((r) => setTimeout(r, 1500));
             await refresh();
           },
+          onDelete: async (id) => {
+            await deleteDeployRecord(id);
+            await refresh();
+          },
+          /* Deploy-specific confirm copy: the service is already stopped and deregistered; the model itself is untouched and redeploying takes one click */
+          deleteDesc: t('dp.deleteHint'),
         }}
       />
       <PageAssistant

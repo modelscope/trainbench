@@ -24,16 +24,16 @@ import { cn } from 'cn';
 /** Backend train status -> detail page task status */
 function toTaskItem(t: TrainTaskInfo): TaskItem {
   const status = mapTaskStatus(t.status);
-  /* Remote shape (mode=remote) shows the server address: where this training run actually executes */
-  const serverUrl =
-    t.params.mode === 'remote' && t.params.server_base_url ? String(t.params.server_base_url) : undefined;
+  /* Runner follows the launch mode verbatim (local/ray/remote): remote tasks drive a twinkle server, and the old hardcoded 'local' mislabeled them. Remote shape also shows the server address: where this training run actually executes */
+  const mode = t.params.mode === 'remote' || t.params.mode === 'ray' ? t.params.mode : 'local';
+  const serverUrl = mode === 'remote' && t.params.server_base_url ? String(t.params.server_base_url) : undefined;
   return {
     id: t.id,
     type: 'train',
     label: trainTaskLabel(t),
     status,
     createdAt: t.startedAt,
-    runner: 'local',
+    runner: mode,
     model: t.model,
     ...(serverUrl ? { serverUrl } : {}),
     /* Creation command: args are the complete spawn arguments assembled by the backend at creation (spawn and display share the source); CLI shape replaces the leading -m swift.dev.cli.<taskType> with a user-readable command; code shape is `python <file>`. See trainCreateCommand for assembly. */

@@ -394,6 +394,8 @@ interface StoredFlow {
   name: string;
   /** Key of the scaffold this was created from; '' for blank creation */
   preset: string;
+  /** Name origin: 'auto' = creation naming (preset/blank, untitled fallback — display falls back to the live-translated scaffold name), 'user' = explicit rename write (exempt). Legacy rows without the marker are exempt like 'user'. */
+  nameBy?: 'auto' | 'user';
   /** Canvas state (frontend nodes/edges/frames shape), purely declarative data */
   graph: unknown;
   createdAt: string;
@@ -421,6 +423,16 @@ function saveFlows(flows: StoredFlow[]): void {
   const home = swiftHome();
   if (!existsSync(home)) mkdirSync(home, { recursive: true });
   writeFileSync(flowsFile(), JSON.stringify(flows, null, 2));
+}
+
+/** Flows persist the canvas authoring form: each node's params must be the NodeParam[] override list (or omitted). The runtime declaration form (params as a dict — the serializeGraph shape submitted to sessions) cannot be rendered by the editor: paramsOf spreads it as an array and the edit page dies on the router error boundary. Rejected at the write boundary so declaration-form graphs never re-enter the store. */
+function flowGraphHasCanvasParams(graph: unknown): boolean {
+  const nodes = (graph as { nodes?: unknown } | undefined)?.nodes;
+  if (!Array.isArray(nodes)) return false;
+  return nodes.every((n) => {
+    const params = (n as { params?: unknown } | undefined)?.params;
+    return params == null || Array.isArray(params);
+  });
 }
 
 /** confineTo for external roots: allowed only when the path falls inside a registered root (relative to it or absolute) and its physical location is inside that root too */
@@ -459,7 +471,7 @@ function workspacePlugins(): StoredPlugin[] {
       id: registered.has(base) ? `${base} (workspace)` : base,
       source: join(dir, n),
       tags: ['workspace'],
-      note: 'agent 写进工作空间 plugins/ 的插件文件',
+      note: errMsg('agent 写进工作空间 plugins/ 的插件文件', 'Plugin file written by the agent under workspace/plugins/'),
     };
   });
 }
@@ -5023,6 +5035,20 @@ function swiftApiPlugin(): Plugin {
             return;
           }
           if (req.method === 'DELETE' && taskId) {
+            /* purge=1: really remove the record — task table entry + history index entry (list page delete button; plain DELETE stays the stop operation). Idempotent on unknown ids; refused while starting/running (stop first, otherwise the record would outlive its process supervision). A deployment leaves no artifact directory: stopping already removed the models.json registration, so removing the record cleans up everything there is. */
+            if (new URL(req.url, 'http://local').searchParams.get('purge') === '1') {
+              const task = deployTasks.get(taskId);
+              if (task && (task.status === 'starting' || task.status === 'running')) {
+                res.statusCode = 409;
+                res.end(JSON.stringify({ error: errMsg('任务仍在运行，请先停止再删除记录', 'Task is still running - stop it before deleting the record') }));
+                return;
+              }
+              if (task) deployTasks.delete(taskId);
+              removeHistory('deploy', taskId);
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ ok: true }));
+              return;
+            }
             const task = deployTasks.get(taskId);
             if (!task) {
               res.statusCode = 404;
@@ -5030,19 +5056,20 @@ function swiftApiPlugin(): Plugin {
               return;
             }
             if (task.status === 'starting' || task.status === 'running') {
-              /* A normal task has a child-process handle, and the exit callback after kill sets stopped and removes the registration; a restart-adopted orphan has no handle, only the recorded pid - finish it up actively after kill. */
+              /* Mark stopped BEFORE kill: the exit callback judges a task whose state is still live by exit code (non-zero = failed), so the flip must land first -- same convention as the train/script stop paths. A normal task has a child-process handle; a restart-adopted orphan has no handle, only the recorded pid - finish it up actively after kill. */
+              task.status = 'stopped';
+              task.updatedAt = touchStamp();
+              pushLog(task, errMsg('[TrainBench] 用户停止部署', '[TrainBench] Deploy stopped by user'));
               if (task.proc) {
                 task.proc.kill('SIGTERM');
               } else if (task.pid) {
                 try {
                   process.kill(task.pid, 'SIGTERM');
                 } catch {
-                  /* Process already gone: finalize directly */
+                  /* Process already gone: finalized above */
                 }
-                task.status = 'stopped';
-                task.updatedAt = touchStamp();
-                unregisterDeployedModel(task);
               }
+              unregisterDeployedModel(task);
             }
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ ok: true }));
@@ -5238,6 +5265,26 @@ function swiftApiPlugin(): Plugin {
             return;
           }
           if (req.method === 'DELETE' && seg0) {
+            /* purge=1: really remove the record — task table entry + history index entry (list page delete button; plain DELETE stays the stop operation). Idempotent on unknown ids; refused while starting/running (stop first, otherwise the record would outlive its supervision). Result files under the run directory stay on disk: deleting the record is not deleting the artifacts. */
+            if (new URL(req.url, 'http://local').searchParams.get('purge') === '1') {
+              const task = evalTasks.get(seg0);
+              /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
+              if (task && !taskOwnedBy(req, task.owner)) {
+                res.statusCode = 404;
+                res.end(JSON.stringify({ error: 'unknown eval task' }));
+                return;
+              }
+              if (task && (task.status === 'starting' || task.status === 'running')) {
+                res.statusCode = 409;
+                res.end(JSON.stringify({ error: errMsg('任务仍在运行，请先停止再删除记录', 'Task is still running - stop it before deleting the record') }));
+                return;
+              }
+              if (task) evalTasks.delete(seg0);
+              removeHistory('eval', seg0);
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ ok: true }));
+              return;
+            }
             const task = evalTasks.get(seg0);
             /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
             if (task && !taskOwnedBy(req, task.owner)) {
@@ -5407,6 +5454,20 @@ function swiftApiPlugin(): Plugin {
             return;
           }
           if (req.method === 'DELETE' && seg0) {
+            /* purge=1: really remove the record — task table entry + history index entry (list page delete button; plain DELETE stays the stop operation). Idempotent on unknown ids; refused while running (stop first). Exported weight directories stay on disk: deleting the record is not deleting the artifacts. */
+            if (new URL(req.url, 'http://local').searchParams.get('purge') === '1') {
+              const task = exportTasks.get(seg0);
+              if (task && task.status === 'running') {
+                res.statusCode = 409;
+                res.end(JSON.stringify({ error: errMsg('任务仍在运行，请先停止再删除记录', 'Task is still running - stop it before deleting the record') }));
+                return;
+              }
+              if (task) exportTasks.delete(seg0);
+              removeHistory('export', seg0);
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ ok: true }));
+              return;
+            }
             const task = exportTasks.get(seg0);
             if (!task) {
               res.statusCode = 404;
@@ -5712,12 +5773,19 @@ function swiftApiPlugin(): Plugin {
           resource: graph.resource,
           secretOnDisk: !!graph.resource?.server_api_key,
         };
+        /* Remote-auth inheritance: when the declaration carries no server_api_key, prefill TWINKLE_SERVER_TOKEN from the settings-page preference (remoteEndpointPref: explicit key wins, else the MS token — same chain as the CLI --server_api_key injection). init_twinkle_client falls back to that env var when api_key=None, and the python bootstrap only overwrites it when the declaration carries its own key. A frontend form prefill is impossible here: GET /api/settings masks credentials, so the browser never holds the real value. */
+        const declKey = String(graph.resource?.server_api_key ?? '').trim();
+        const prefKey = remoteEndpointPref().apiKey.trim();
+        const remoteAuthEnv = graph.resource?.mode === 'remote' && !declKey && prefKey && prefKey !== '***'
+          ? { TWINKLE_SERVER_TOKEN: prefKey }
+          : {};
         const proc = spawn(resolvePython(), ['-m', 'swift.dev.webui.session', join(dir, 'graph.json')], {
           cwd: dir,
           env: {
             /* Same environment source as the other executors: the chosen interpreter's bin goes first on PATH (spawnEnv) */
             ...spawnEnv(),
             USE_SWIFT_V5: '1',
+            ...remoteAuthEnv,
           },
           stdio: ['pipe', 'pipe', 'pipe'],
         });
@@ -6034,7 +6102,7 @@ function swiftApiPlugin(): Plugin {
                   const alive = session && session.proc && session.proc.exitCode === null
                     && !['released', 'lost'].includes(session.state);
                   return {
-                    id: f.id, name: f.name, preset: f.preset, updatedAt: f.updatedAt,
+                    id: f.id, name: f.name, preset: f.preset, nameBy: f.nameBy, updatedAt: f.updatedAt,
                     ...(alive ? { session: { id: session!.id, state: session!.state } } : {}),
                   };
                 }),
@@ -6050,10 +6118,19 @@ function swiftApiPlugin(): Plugin {
               res.end(JSON.stringify({ error: tStatic('api.srvCanvasDeclarationRequired') }));
               return;
             }
+            if (!flowGraphHasCanvasParams(graph)) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: errMsg('图节点参数必须是参数数组（每项含 label 与 value）或省略——运行声明形态的 params 无法被编辑器渲染', 'graph node params must be an array of entries with label and value, or omitted — runtime declaration params cannot be rendered by the editor') }));
+              return;
+            }
             const now = new Date().toISOString();
+            /* An explicit name is user data (rename / script / YAML import → nameBy='user'); creation without one is auto naming ('auto', untitled fallback) so the list can render it live-translated instead of pinning a locale snapshot. The fallback picks the settings locale per write: tStatic's mirror stays zh on the node side (see static.ts). */
+            const explicitName = String(body?.name ?? '').trim();
             const flow: StoredFlow = {
               id: `flow-${randomUUID().slice(0, 8)}`,
-              name: String(body?.name ?? '').trim() || '未命名编排',
+              name: explicitName || errMsg('未命名编排', 'Untitled experiment'),
+              nameBy: explicitName ? 'user' : 'auto',
               preset: String(body?.preset ?? ''),
               graph,
               createdAt: now,
@@ -6079,7 +6156,17 @@ function swiftApiPlugin(): Plugin {
           }
           if (req.method === 'PUT') {
             const body = await readJsonBody(req);
-            if (typeof body?.name === 'string' && body.name.trim()) flow.name = body.name.trim();
+            /* Only an actual rename flips the marker: autosave echoes the unchanged name, and a same-value write must not demote an auto-named record to 'user' */
+            if (typeof body?.name === 'string' && body.name.trim() && body.name.trim() !== flow.name) {
+              flow.name = body.name.trim();
+              flow.nameBy = 'user';
+            }
+            if (body?.graph && Array.isArray(body.graph.nodes) && !flowGraphHasCanvasParams(body.graph)) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: errMsg('图节点参数必须是参数数组（每项含 label 与 value）或省略——运行声明形态的 params 无法被编辑器渲染', 'graph node params must be an array of entries with label and value, or omitted — runtime declaration params cannot be rendered by the editor') }));
+              return;
+            }
             if (body?.graph && Array.isArray(body.graph.nodes)) flow.graph = body.graph;
             flow.updatedAt = new Date().toISOString();
             saveFlows(flows);

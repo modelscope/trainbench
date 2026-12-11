@@ -229,6 +229,8 @@ export function WorkflowEditorPage() {
   const [graph, setGraph] = useState(() => clonePreset(DEFAULT_PRESET));
   /** Experiment name: shown in the list and used as the persisted name. Empty falls back to the source scaffold's name (reflected in the placeholder) */
   const [flowName, setFlowName] = useState('');
+  /** Preset key of the loaded experiment ('' = blank; null = unsaved /workflow/new): display fallback for auto-named records — kept apart from `preset` because a saved blank flow leaves that state at DEFAULT_PRESET */
+  const [flowPresetKey, setFlowPresetKey] = useState<string | null>(null);
   /* Experiment just created in this instance: no need to re-read the freshly written graph from storage on route jump */
   const createdLocally = useRef(false);
   /** Whether the saved experiment finished loading: no autosave writes before it completes — GpuPicker auto-checks the first free GPU on mount, and a write before the getFlow backfill would overwrite the user's last GPU choice */
@@ -310,11 +312,33 @@ export function WorkflowEditorPage() {
     }
     flowLoaded.current = false;
     let cancelled = false;
+    /* The workspace shell keeps this component alive across list<->editor switches (hidden containers, never unmounted): navigating to a different :id re-runs this effect while the run/log/inspector panels still show the previous experiment — reset the whole runtime set alongside the canvas, mirroring loadPreset's switch cleanup. Same-flow round trips (draft semantics) keep their state: the effect only re-runs when the id actually changes. */
+    stopPoll();
+    activeRun.current = null;
+    submittingRef.current = false;
+    setSubmitting(false);
+    setRunId(null);
+    setActiveEdges(null);
+    setUsedEdges([]);
+    setSelected(null);
+    setInspectorOpen(false);
+    setRunState('idle');
+    setLogLines([]);
+    setLogOpen(false);
+    setCodeDirty(false);
+    setUpgradeOffer(null);
+    setUpgradeOpen(false);
+    /* The resource declaration belongs to the loaded graph: a flow without one must not inherit the previous experiment's GPU picks (resourceFromGraph gates the session-snapshot backfill below) */
+    setGpuSel({ ...EMPTY_GPU_SELECTION });
+    setClusterAddress('');
+    resourceFromGraph.current = false;
     void (async () => {
       try {
         const flow = await getFlow(flowId);
         if (cancelled) return;
-        setFlowName(flow.name);
+        /* Auto-named experiments (preset/blank creation) keep the input empty: the title falls back to the live-translated scaffold name, and autosave omits name so the auto marker never flips to 'user' */
+        setFlowName(flow.nameBy === 'auto' ? '' : flow.name);
+        setFlowPresetKey(flow.preset ?? '');
         /* Historical graph older than the current version (missing version counts as v4): go through the backend upgrade service for a copy rather than treating label/value edit state as an execution declaration — declaration conversion lives in the backend normalizeGraph. */
         const rawVersion = typeof flow.graph.version === 'number' && Number.isInteger(flow.graph.version)
           ? flow.graph.version : 4;
@@ -333,15 +357,20 @@ export function WorkflowEditorPage() {
           }
         }
         /* The graph state is shaped as Preset (canvas triple + scaffold meta): only swap the triple. version records the canvas's real declaration version — save/submit write it back before the upgrade copy is applied, so re-reading triggers the upgrade again and the fallback is not burned by a version stamp. */
+        const rawNodes: GraphNode[] = Array.isArray(flow.graph.nodes) ? (flow.graph.nodes as GraphNode[]) : [];
+        /* Declaration-form graphs (node params as a dict — the serializeGraph runtime shape that scripts may have written straight into the flows store) are not renderable: run them through the same declaration->canvas conversion the upgrade path uses instead of crashing paramsOf on first render. One dict-form node converts the whole graph; the next autosave persists the converted form. */
+        const nodesIn = rawNodes.some((n) => n.params != null && !Array.isArray(n.params))
+          ? canvasNodesFromDeclaration(rawNodes as unknown as WorkflowNodeDecl[], [])
+          : rawNodes;
         setGraph((g) => ({
           ...g,
           version: rawVersion,
-          nodes: Array.isArray(flow.graph.nodes) ? (flow.graph.nodes as GraphNode[]) : [],
+          nodes: nodesIn,
           edges: Array.isArray(flow.graph.edges) ? (flow.graph.edges as GraphEdge[]) : [],
           frames: Array.isArray(flow.graph.frames) ? (flow.graph.frames as GraphFrame[]) : [],
         }));
         reseedSeq(
-          Array.isArray(flow.graph.nodes) ? (flow.graph.nodes as GraphNode[]) : [],
+          nodesIn,
           Array.isArray(flow.graph.edges) ? (flow.graph.edges as GraphEdge[]) : [],
           Array.isArray(flow.graph.frames) ? (flow.graph.frames as GraphFrame[]) : [],
         );
@@ -398,8 +427,12 @@ export function WorkflowEditorPage() {
 
   const { nodes, edges, frames = [] } = graph;
   const selectedNode = nodes.find((n) => n.id === selected) ?? null;
-  /** Experiment name shared by display and serialization: the user's name wins, falling back to the source scaffold's name */
-  const displayName = flowName.trim() || t(preset.label);
+  /** Live-translated scaffold name of the loaded experiment (undefined for blank / removed scaffolds) */
+  const flowPresetDef = flowPresetKey === null ? undefined : PRESETS.find((x) => x.key === flowPresetKey);
+  /** Experiment name shared by display and serialization: the user's name wins; auto-named records fall back to the live-translated scaffold name (preset flows) or the untitled placeholder (blank / unknown scaffold), never the stored snapshot */
+  const displayName = flowName.trim()
+    || (flowPresetKey === null ? t(preset.label)
+      : flowPresetDef ? t(flowPresetDef.label) : t('wf.untitledFlow'));
   const setNodes = (fn: (ns: GraphNode[]) => GraphNode[]) =>
     setGraph((g) => ({ ...g, nodes: fn(g.nodes) }));
   const setEdges = (fn: (es: GraphEdge[]) => GraphEdge[]) =>
@@ -437,12 +470,16 @@ export function WorkflowEditorPage() {
     return mode === 'expo' && decl.mode === 'remote' ? { ...decl, server_api_key: '' } : decl;
   };
 
-  /* Demo-mode lock: the local tier is entirely unselectable (the server-side tier guard rejects it too); a local declaration restored from the persisted graph or a session snapshot converges to the remote tier. The endpoint and the session token are filled from the visitor's settings while they are still empty — settings can land after this effect's first pass (direct open / refresh, where the persisted declaration carries no token either). Only fills empties, so a manual edit is never overwritten. */
+  /* Resource-tier convergence: an empty remote address inherits the settings-page Twinkle Server default (both modes); expo additionally locks the local tier to remote. All fills are empty-only — manual per-flow declarations always win. */
   useEffect(() => {
-    if (mode !== 'expo') return;
     setGpuSel((s) => {
       if (s.mode !== 'local' && s.mode !== 'remote') return s;
       const serverUrl = s.serverUrl || (settings.serverBaseUrl ?? '');
+      /* Both modes: an empty remote address inherits the settings-page Twinkle Server default. The python session hard-rejects an empty resource.server_url (graph.py: remote 模式必须给出 twinkle-server 地址) and the model list already resolves through the same fallback, so a blank field only looks configured and fails at run submit. Only fills empties — a manual per-flow address always wins and pins into the graph. */
+      if (mode !== 'expo') {
+        return s.mode === 'remote' && serverUrl !== s.serverUrl ? { ...s, serverUrl } : s;
+      }
+      /* Demo-mode lock: the local tier is entirely unselectable (the server-side tier guard rejects it too); a local declaration restored from the persisted graph or a session snapshot converges to the remote tier. The endpoint and the session token are filled from the visitor's settings while they are still empty — settings can land after this effect's first pass (direct open / refresh, where the persisted declaration carries no token either). Only fills empties, so a manual edit is never overwritten. */
       const serverApiKey = s.serverApiKey || remoteSessionToken;
       const nextMode = s.mode === 'local' ? 'remote' : s.mode;
       return serverUrl === s.serverUrl && serverApiKey === s.serverApiKey && nextMode === s.mode
@@ -530,7 +567,8 @@ export function WorkflowEditorPage() {
         .catch((error) => toast.error(String(error)));
       return;
     }
-    createFlow(graphOut(), { name: name || t(preset.label), preset: preset.key })
+    /* No explicit name = server-side auto naming (nameBy='auto'): the stored snapshot never pins one locale */
+    createFlow(graphOut(), { ...(name ? { name } : {}), preset: preset.key })
       .then((id) => {
         createdLocally.current = true;
         navigate(`/workflow/${id}/edit`, { replace: true });
@@ -1269,8 +1307,15 @@ export function WorkflowEditorPage() {
                 {t('wf.globalConfigHint')}
               </p>
               <div className="mt-2">
-                {/* Exhibition-mode tier lock: the local GPU tier picker is hidden (converging effect + server-side guard) */}
-                <GpuPicker value={gpuSel} onChange={setGpuSel} allowRemote allowLocal={mode !== 'expo'} />
+                {/* Exhibition-mode tier lock: the local GPU tier picker is hidden (converging effect + server-side guard).
+                    apiKeyInherited: the settings context carries the masked echo ('***'), so the truth never enters the DOM — the picker only gets a "a key is configured" flag and displays the settings-page mask for an empty declaration. */}
+                <GpuPicker
+                  value={gpuSel}
+                  onChange={setGpuSel}
+                  allowRemote
+                  allowLocal={mode !== 'expo'}
+                  apiKeyInherited={!!settings.serverApiKey}
+                />
                 {gpuSel.mode === 'cluster' && (
                   <label className="mt-2.5 block">
                     <span className="text-muted-foreground mb-1 block text-xs">{t('wf.clusterAddress')}</span>

@@ -6,7 +6,7 @@ import { MODULES } from '@/theme/modules';
 import { PageAssistant } from '@/components/PageAssistant';
 import { useSettings } from '@/settings/SettingsContext';
 import { mapTaskStatus, type TaskItem } from '@/mock/types';
-import { listExports, renameExport, stopExport, type ExportTaskInfo } from '@/api/export';
+import { deleteExportRecord, listExports, renameExport, stopExport, type ExportTaskInfo } from '@/api/export';
 import { useT, type MessageKey } from '@/i18n';
 
 type TFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
@@ -74,6 +74,12 @@ export function ExportListPage() {
             await stopExport(id);
             await refresh();
           },
+          onDelete: async (id) => {
+            await deleteExportRecord(id);
+            await refresh();
+          },
+          /* Export-specific confirm copy: the record goes away but exported weight directories stay on disk */
+          deleteDesc: t('exp.deleteHint'),
         }}
       />
       <PageAssistant

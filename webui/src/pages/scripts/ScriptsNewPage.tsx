@@ -13,10 +13,13 @@ import { Button } from '@/components/ui/button';
 import { MODULES } from '@/theme/modules';
 import { listScriptCandidates, listScripts, startScript } from '@/api/scripts';
 import { useT } from '@/i18n';
+import { useSettings } from '@/settings/SettingsContext';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 /** New script task: a script path inside the workspace (file or multi-file directory; directories locate the entry by convention: main.py / run.py / __main__.py first for python, then main.sh / run.sh / main.js / index.js for shell/node). Runs as a background task: any language (interpreter dispatched by extension), no time limit, live logs, stoppable anytime. New scripts are written with the agent in chat (write_file to the workspace, then rerun here) - paste/upload entries have been removed. */
 export function ScriptsNewPage() {
   const { t } = useT();
+  const { mode } = useSettings();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   /* Template clone entry: 'New from template' on list/detail passes ?from=<task id> to prefill */
@@ -106,9 +109,25 @@ export function ScriptsNewPage() {
       fields={fields}
       onSubmit={() => void submit()}
       actions={
-        <Button onClick={() => void submit()} disabled={submitting}>
-          <Play /> {submitting ? t('tn.launching') : t('sc.launchBtn')}
-        </Button>
+        /* Launch disabled in expo mode: running spawns processes on the shared run machine and the server already
+           403s POST /api/scripts; a direct /scripts/new URL must also be blocked (the disabled list entry is only
+           the first line). */
+        mode === 'expo' ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className="inline-flex cursor-not-allowed">
+                <Button className="pointer-events-none" disabled>
+                  <Play /> {t('sc.launchBtn')}
+                </Button>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>{t('sc.expoDisabled')}</TooltipContent>
+          </Tooltip>
+        ) : (
+          <Button onClick={() => void submit()} disabled={submitting}>
+            <Play /> {submitting ? t('tn.launching') : t('sc.launchBtn')}
+          </Button>
+        )
       }
       sections={[
         {

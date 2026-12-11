@@ -13,6 +13,8 @@ export interface FlowSummary {
   name: string;
   /** Scaffold key of the creation source; '' when created blank */
   preset: string;
+  /** Name origin: 'auto' = creation naming (preset/blank, untitled fallback — the display falls back to the live-translated scaffold name), 'user' = explicit name (rename / script / YAML import; exempt from translation). Legacy rows without the marker are exempt like 'user'. */
+  nameBy?: 'auto' | 'user';
   updatedAt: string;
   /** Resident session of this experiment (only while the process is alive): releasing it returns GPU memory and background resources */
   session?: { id: string; state: string };
@@ -79,7 +81,7 @@ export async function listFlows(): Promise<FlowSummary[]> {
     /* Runs are still server-side, so resident sessions are attached by experiment id and the list page keeps its release entry; a session that already ended (released / lost — the server sets one of the two when the process exits) is not resident and gets no badge. A failed lookup only drops the badge, never the row. */
     const rows = readExpoFlows().sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
     return Promise.all(rows.map(async (r) => {
-      const base: FlowSummary = { id: r.id, name: r.name, preset: r.preset, updatedAt: r.updatedAt };
+      const base: FlowSummary = { id: r.id, name: r.name, preset: r.preset, nameBy: r.nameBy, updatedAt: r.updatedAt };
       try {
         const snap = await getWorkflowSessionByKey(r.id);
         if (!snap || ['released', 'lost'].includes(snap.session.state)) return base;
@@ -103,6 +105,7 @@ export async function createFlow(graph: FlowGraph, opts?: { name?: string; prese
       {
         id,
         name: String(opts?.name ?? '').trim() || tStatic('wf.untitledFlow'),
+        nameBy: opts?.name ? 'user' : 'auto',
         preset: String(opts?.preset ?? ''),
         updatedAt: now,
         createdAt: now,
@@ -137,8 +140,11 @@ export async function saveFlow(id: string, patch: { name?: string; graph?: FlowG
     const rows = readExpoFlows();
     const row = rows.find((r) => r.id === id);
     if (!row) throw new Error(tStatic('api.saveFlowFailed', { status: 404 }));
-    /* Same write rules as the server: an empty name keeps the stored one, a graph without a nodes array is ignored */
-    if (typeof patch.name === 'string' && patch.name.trim()) row.name = patch.name.trim();
+    /* Same write rules as the server: an empty name keeps the stored one, a graph without a nodes array is ignored; only an actual rename flips the nameBy marker (an echoed same-value write must not demote an auto-named record) */
+    if (typeof patch.name === 'string' && patch.name.trim() && patch.name.trim() !== row.name) {
+      row.name = patch.name.trim();
+      row.nameBy = 'user';
+    }
     if (patch.graph && Array.isArray(patch.graph.nodes)) row.graph = withoutCredential(patch.graph);
     row.updatedAt = new Date().toISOString();
     writeExpoFlows(rows);

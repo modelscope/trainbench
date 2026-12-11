@@ -74,6 +74,7 @@ export function GpuPicker({
   allowCluster = true,
   allowRemote = false,
   allowRayAddress = false,
+  apiKeyInherited = false,
 }: {
   value: GpuSelection;
   onChange: (v: GpuSelection) => void;
@@ -85,6 +86,8 @@ export function GpuPicker({
   allowRemote?: boolean;
   /** false = the cluster mode hides the Ray cluster address input (pages without ray, such as export) */
   allowRayAddress?: boolean;
+  /** true = the settings page has a Twinkle Server API key configured: an empty declaration inherits it at run time (injected server-side at spawn; the browser never holds the real value). Shown with the settings-page mask convention — dots while empty and unfocused, blank for a fresh entry while focused. */
+  apiKeyInherited?: boolean;
 }) {
   const [gpus, setGpus] = useState<GpuInfo[]>([]);
   const { t } = useT();
@@ -135,6 +138,9 @@ export function GpuPicker({
         : [...value.cards, index].sort((a, b) => a - b),
     });
 
+  /* Masked display of the inherited API key (settings-page convention): the dots live in the display layer only — the declaration state stays '' (= inherit, the run injects the settings key) so no '***' can leak into the persisted graph. Focusing reveals the actual field state for a fresh entry; blurring without edits restores the mask. */
+  const [keyFocused, setKeyFocused] = useState(false);
+
   /* Modes are assembled from the switches: with a single mode no switch bar is rendered, only that mode's content */
   const modeOptions = [
     ...(allowLocal ? [{ value: 'local', label: t('gpu.local') }] : []),
@@ -168,9 +174,16 @@ export function GpuPicker({
               className="h-8"
               type="password"
               placeholder={t('gpu.serverApiKeyOptional')}
-              value={value.serverApiKey}
+              value={keyFocused ? value.serverApiKey : value.serverApiKey || (apiKeyInherited ? '***' : '')}
+              onFocus={() => setKeyFocused(true)}
+              onBlur={() => setKeyFocused(false)}
               onChange={(e) => onChange({ ...value, serverApiKey: e.target.value })}
             />
+            {apiKeyInherited && !value.serverApiKey && (
+              <span className="text-muted-foreground mt-1 block text-[11px] leading-4">
+                {t('gpu.serverApiKeyInherited')}
+              </span>
+            )}
           </label>
           <p className="text-muted-foreground text-[11px] leading-4">{t('gpu.remoteHint')}</p>
         </div>

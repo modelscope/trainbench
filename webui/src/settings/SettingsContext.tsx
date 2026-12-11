@@ -83,14 +83,16 @@ const EXPO_STORAGE_KEY = 'trainbench-expo-settings';
 /** Legacy localStorage key: for migration only (read once and discarded, machine side becomes the single source of truth) */
 const LEGACY_STORAGE_KEY = 'swift-webui.settings.v1';
 
-/** GET /api/mode payload: launch mode + deployment default twinkle-server endpoint (TRAINBENCH_SERVER_BASE_URL, '' when unset) */
+/** GET /api/mode payload: launch mode + deployment default twinkle-server endpoint (TRAINBENCH_SERVER_BASE_URL, '' when unset) + deployment default UI language (TRAINBENCH_LANGUAGE, 'en' when unset/unparseable) */
 interface BootInfo {
   mode: 'normal' | 'expo';
   serverBaseUrl: string;
+  locale: UiLocale;
 }
 
-/** The server file may hold partial fields (old versions/hand-written): merge layer by layer + dangling bindings fall back */
-function mergeSaved(saved: unknown): Settings {
+/** The server file may hold partial fields (old versions/hand-written): merge layer by layer + dangling bindings fall back.
+    localeDefault: the deployment default (TRAINBENCH_LANGUAGE via GET /api/mode) used when the copy carries no explicit locale — an explicit 'zh'/'en' always wins. */
+function mergeSaved(saved: unknown, localeDefault: UiLocale = 'en'): Settings {
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return DEFAULTS;
   const s = saved as Partial<Settings>;
   /* Old copies may still carry the retired maxTokens / thinking fields: only the current three are read */
@@ -112,8 +114,8 @@ function mergeSaved(saved: unknown): Settings {
   if (!systemPrompts.prompts.some((p) => p.id === systemPrompts.researchId)) {
     systemPrompts = { ...systemPrompts, researchId: systemPrompts.prompts[0].id };
   }
-  /* Enum fields are sanitized separately (old files may lack them / hand-written files may have invalid values). Only an explicit 'zh' keeps Chinese; missing/invalid falls to the product default 'en' */
-  const locale: UiLocale = s.locale === 'zh' ? 'zh' : 'en';
+  /* Enum fields are sanitized separately (old files may lack them / hand-written files may have invalid values). An explicit 'zh'/'en' wins; missing/invalid falls to the deployment default */
+  const locale: UiLocale = s.locale === 'zh' || s.locale === 'en' ? s.locale : localeDefault;
   const theme: UiTheme =
     s.theme === 'light' || s.theme === 'dark' || s.theme === 'system' ? s.theme : 'system';
   const hub: HubMode = s.hub === 'hf' ? 'hf' : 'ms';
@@ -164,7 +166,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      let next: BootInfo = { mode: 'normal', serverBaseUrl: '' };
+      let next: BootInfo = { mode: 'normal', serverBaseUrl: '', locale: 'en' };
       try {
         const res = await fetch('/api/mode');
         if (res.ok) {
@@ -172,6 +174,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
           next = {
             mode: body.mode === 'expo' ? 'expo' : 'normal',
             serverBaseUrl: typeof body.serverBaseUrl === 'string' ? body.serverBaseUrl : '',
+            locale: body.locale === 'zh' ? 'zh' : 'en',
           };
         }
       } catch {
@@ -196,10 +199,11 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       let next = DEFAULTS;
       try {
         const raw = sessionStorage.getItem(EXPO_STORAGE_KEY);
-        if (raw) next = mergeSaved(JSON.parse(raw));
+        if (raw) next = mergeSaved(JSON.parse(raw), boot.locale);
       } catch {
         /* Corrupt/unusable session copy: use the defaults */
       }
+      if (next === DEFAULTS) next = { ...DEFAULTS, locale: boot.locale };
       setSettings(withServerBaseDefault(next, deploymentDefault));
       setLoaded(true);
       return;
@@ -209,12 +213,12 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`status ${r.status}`))))
       .then((saved: unknown) => {
         if (cancelled) return;
-        let next = mergeSaved(saved);
+        let next = mergeSaved(saved, boot.locale);
         const hasFile = saved && typeof saved === 'object' && Object.keys(saved).length > 0;
         if (!hasFile) {
           try {
             const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
-            if (legacy) next = mergeSaved({ ...JSON.parse(legacy) });
+            if (legacy) next = mergeSaved({ ...JSON.parse(legacy) }, boot.locale);
           } catch {
             /* Corrupt/unusable legacy data: use the defaults */
           }
@@ -224,7 +228,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       })
       .catch(() => {
         /* Server unreachable: run with defaults first; this session's changes are POSTed after recovery */
-        setSettings(withServerBaseDefault(DEFAULTS, deploymentDefault));
+        setSettings(withServerBaseDefault({ ...DEFAULTS, locale: boot.locale }, deploymentDefault));
         setLoaded(true);
       });
     return () => {
@@ -272,9 +276,9 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
-  /* Restore defaults (including the prompt library back to presets); the deployment default endpoint is a default too, so it comes back with them */
+  /* Restore defaults (including the prompt library back to presets); the deployment defaults (endpoint, locale) are defaults too, so they come back with them */
   const reset = useCallback(
-    () => setSettings(withServerBaseDefault({ ...DEFAULTS, colorSchemes: defaultColorSchemes() }, boot?.serverBaseUrl ?? '')),
+    () => setSettings(withServerBaseDefault({ ...DEFAULTS, locale: boot?.locale ?? 'en', colorSchemes: defaultColorSchemes() }, boot?.serverBaseUrl ?? '')),
     [boot],
   );
   const dismissTips = useCallback(() => setTipsDismissed(true), []);

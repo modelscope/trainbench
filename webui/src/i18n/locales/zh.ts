@@ -79,7 +79,7 @@ export const zh = {
   'settings.appearance': '外观',
   'settings.appearanceDesc': '界面语言、明暗模式与独立配色',
   'settings.language': '语言',
-  'settings.languageHint': '切换后立即生效，存储在运行机器',
+  'settings.languageHint': '切换后立即生效，存储在运行机器；部署可用环境变量 TRAINBENCH_LANGUAGE 设置默认语言',
   'settings.theme': '主题',
   'settings.lightColors': '浅色配色',
   'settings.darkColors': '深色配色',

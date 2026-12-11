@@ -153,6 +153,11 @@ function launchMode(): 'normal' | 'expo' {
   return process.env.TRAINBENCH_MODE === 'expo' ? 'expo' : 'normal';
 }
 
+/* Deployment default for the UI language: TRAINBENCH_LANGUAGE=zh makes fresh sessions open in Chinese. It is a default, not a lock — an explicit choice made in settings (persisted machine-side or in the expo session) always wins; anything unset/unparseable falls back to en. */
+function launchLocale(): 'zh' | 'en' {
+  return (process.env.TRAINBENCH_LANGUAGE ?? '').trim().toLowerCase() === 'zh' ? 'zh' : 'en';
+}
+
 /* Hub source for model/dataset downloads and the skill catalog. Priority: TRAINBENCH_HUB (explicit TrainBench override) > USE_HF (swift's execution-layer variable, passed through by spawnEnv, so TrainBench must read it too; strtobool semantics, both true and false values count as locked) > settings toggle > modelscope. spawn env, skill groups and catalog ids all read hubMode() live, so toggling takes effect without restart. */
 function hubEnvValue(): string {
   return (process.env.TRAINBENCH_HUB ?? '').trim().toLowerCase();
@@ -5547,11 +5552,11 @@ function swiftApiPlugin(): Plugin {
         }
       });
 
-      /* Launch mode: GET /api/mode -> { mode, serverBaseUrl }. The frontend reads it once at boot to decide the demo form and
-         to prefill the settings page's twinkle-server address with the deployment default (TRAINBENCH_SERVER_BASE_URL, '' when unset). Note the mount path is a string prefix of /api/models ('mode' + 'ls'), so it must be registered after /api/models - all branches there terminate the response, so the ordering here does not intercept. */
+      /* Launch mode: GET /api/mode -> { mode, serverBaseUrl, locale }. The frontend reads it once at boot to decide the demo form,
+         to prefill the settings page's twinkle-server address with the deployment default (TRAINBENCH_SERVER_BASE_URL, '' when unset), and to seed the UI language default (TRAINBENCH_LANGUAGE). Note the mount path is a string prefix of /api/models ('mode' + 'ls'), so it must be registered after /api/models - all branches there terminate the response, so the ordering here does not intercept. */
       server.middlewares.use('/api/mode', (_req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ mode: launchMode(), serverBaseUrl: serverBaseEnv() }));
+        res.end(JSON.stringify({ mode: launchMode(), serverBaseUrl: serverBaseEnv(), locale: launchLocale() }));
       });
 
       /* Hub source and lock state: GET /api/hub -> { hub, locked }. locked = TRAINBENCH_HUB was set at startup - integrated deployments pin the hub in the environment, and the settings page disables the toggle accordingly (changes would be overridden by env; better to state it than let the user edit in vain). */

@@ -80,7 +80,7 @@ export const en: Partial<MessageTable> = {
   'settings.appearance': 'Appearance',
   'settings.appearanceDesc': 'Interface language, appearance mode and independent color schemes',
   'settings.language': 'Language',
-  'settings.languageHint': 'Applies immediately; stored on the host machine',
+  'settings.languageHint': 'Applies immediately; stored on the host machine; deployments can set the default via the TRAINBENCH_LANGUAGE environment variable',
   'settings.theme': 'Theme',
   'settings.lightColors': 'Light colors',
   'settings.darkColors': 'Dark colors',

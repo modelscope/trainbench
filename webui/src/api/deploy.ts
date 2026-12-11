@@ -136,3 +136,11 @@ export function parallelFlags(engine: string, v: { tp?: number; pp?: number; ep?
     ...(v.ep ? [`${m.ep} true`] : []),
   ];
 }
+
+/** Card count + engine width -> the deployment layout flag (--parallel_spec; same rule as spawnArgs in vite.config.ts). dp is the replica count and tp/pp the width of one engine worker, replicas x width being the card count; the card count alone names one replica per card. One card names nothing: swift then derives the layout from the engine flags. */
+export function deploySpecFlags(nproc: number, v: { tp?: number; pp?: number }): string[] {
+  if (!(nproc > 1)) return [];
+  const tp = v.tp && v.tp > 1 ? v.tp : 1;
+  const pp = v.pp && v.pp > 1 ? v.pp : 1;
+  return [`--parallel_spec dp${nproc / (tp * pp)}${tp > 1 ? `tp${tp}` : ''}${pp > 1 ? `pp${pp}` : ''}`];
+}

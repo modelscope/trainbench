@@ -519,8 +519,9 @@ export function TrainNewPage() {
     listOrmRules().then((r) => { if (alive) setOrmRules(r); }).catch(() => {});
     return () => { alive = false; };
   }, []);
-  /* Process count (--nproc_per_node): online RL takes the training group's card count, everything else the whole pool; flag only when >1 */
+  /* Trainer card count (--parallel_spec dpN): online RL takes the training group's card count, everything else the whole pool; flag only when >1 and no layout already names the trainer (the parallel planner's, in params / plan flags / extra args), which the backend applies the same way */
   const nproc = isOnlineRl && rlInfo.valid ? rlInfo.actorCards : totalGpus;
+  const trainerLayoutNamed = Boolean(params.parallel_spec || planFlagMap.parallel_spec || plannerExtra.parallel_spec);
 
   /* Parameter keys active in the current mode (paramFieldsFor shares its source with the page render conditions): params KV persists across modes (values aren't cleared when the page hides fields), so command preview and submission both drop condition keys outside the active surface. Otherwise leftover flags reach the command line and get rejected or silently lose meaning (the AI's always-full writable set makes such leftovers likelier; this final filter is its opposite-side gate). */
   const activeFields = paramFieldsFor(taskType, rlType, tuner, { ...params, ...plannerExtra });
@@ -545,7 +546,7 @@ export function TrainNewPage() {
       ...(valDatasets.length ? [`--val_dataset ${valDatasets.map(shellWord).join(' ')}`] : []),
       `--tuner ${tuner}`,
       ...(plugins.length ? [`--external_plugins ${plugins.map(shellWord).join(' ')}`] : []),
-      ...(nproc > 1 ? [`--nproc_per_node ${nproc}`] : []),
+      ...(nproc > 1 && !trainerLayoutNamed ? [`--parallel_spec dp${nproc}`] : []),
       /* Online RL dual-group placement: the CLI default is colocate, standalone must be declared explicitly */
       ...(isOnlineRl && rlInfo.valid ? [`--sampler_mode ${rlPlacement.placement}`] : []),
       /* Parallel-plan flags (written back live from the modal): backend choice and per-group spec / vllm engine shape */

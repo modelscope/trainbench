@@ -18,12 +18,12 @@ import { useSettings } from '@/settings/SettingsContext';
 import { MODULES } from '@/theme/modules';
 import { listCatalog, modelOption, listCkptCatalog, ckptOption, ckptPick, type CatalogEntry, type CkptEntry } from '@/api/catalog';
 import { listPlugins } from '@/api/plugins';
-import { listDeploys, parallelFlags, startDeploy } from '@/api/deploy';
+import { deploySpecFlags, listDeploys, parallelFlags, startDeploy } from '@/api/deploy';
 import { prefillIntro, usePrefill } from '@/store/prefill';
 import { useT } from '@/i18n';
 import { ParallelPlanner, type ParallelValue } from './ParallelPlanner';
 
-/** New deployment: the form talks directly to the vite task runner (POST /api/deploy). Attached mode (no --detach): the task is owned by TrainBench and stopping sends SIGTERM for a graceful shutdown. Each deployment owns a port, all serving the standard /v1 path. Once ready, the endpoint is added to the model config page automatically. GPU allocation has two modes: local mode selects cards via CUDA_VISIBLE_DEVICES; declaring a card count only states the number (no specific cards: locally the driver assigns them, remotely the cluster scheduler does). The card count feeds --nproc_per_node (Ray gives the sampler N cards; tensor parallelism is derived by the engine from the visible cards). The cluster tier optionally takes a Ray cluster address (--ray_address) to join an existing cluster; empty = a dedicated in-task cluster (isolated via RAY_TMPDIR, see rayTmpDir) */
+/** New deployment: the form talks directly to the vite task runner (POST /api/deploy). Attached mode (no --detach): the task is owned by TrainBench and stopping sends SIGTERM for a graceful shutdown. Each deployment owns a port, all serving the standard /v1 path. Once ready, the endpoint is added to the model config page automatically. GPU allocation has two modes: local mode selects cards via CUDA_VISIBLE_DEVICES; declaring a card count only states the number (no specific cards: locally the driver assigns them, remotely the cluster scheduler does). The card count and the engine width form the --parallel_spec layout (Ray gives the sampler dp x tp x pp cards; tensor parallelism is the tp axis of the same spec). The cluster tier optionally takes a Ray cluster address (--ray_address) to join an existing cluster; empty = a dedicated in-task cluster (isolated via RAY_TMPDIR, see rayTmpDir) */
 export function DeployNewPage() {
   const { t } = useT();
   const { mode } = useSettings();
@@ -170,7 +170,7 @@ export function DeployNewPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /* Card count: number of selected cards in local mode, declared count in cluster mode; feeds --nproc_per_node */
+  /* Card count: number of selected cards in local mode, declared count in cluster mode; feeds the --parallel_spec layout */
   const nproc = gpuSel.mode === 'local' ? gpuSel.cards.length : (gpuSel.count ?? 0);
   /* Merging only applies when an adapter is actually attached (written when a LoRA checkpoint is selected); the switch is disabled for full models */
   const merging = mergeLora && adapters.length > 0;
@@ -191,7 +191,7 @@ export function DeployNewPage() {
       /* merging is true only when an adapter is actually attached; the switch is disabled and ineffective for full models */
       ...(merging ? ['    --merge_lora true \\'] : []),
       ...(plugins.length ? [`    --external_plugins ${plugins.join(' ')} \\`] : []),
-      ...(nproc > 1 ? [`    --nproc_per_node ${nproc} \\`] : []),
+      ...deploySpecFlags(nproc, parallel).map((f) => `    ${f} \\`),
       ...pFlags.map((f) => `    ${f} \\`),
       /* Ray address given in the cluster tier: --ray_address joins an existing cluster (empty = dedicated in-task cluster, not shown) */
       ...(gpuSel.mode === 'cluster' && gpuSel.rayAddress.trim()

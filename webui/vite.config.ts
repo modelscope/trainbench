@@ -1648,7 +1648,7 @@ interface TrainTask {
   plugins: string[];
   /** Local GPU selection (CUDA_VISIBLE_DEVICES) */
   gpus?: number[];
-  /** Cluster GPU count (--nproc_per_node) */
+  /** Cluster GPU count (--parallel_spec) */
   gpuCount?: number;
   /* Ray cluster address (effective when params.mode='ray'): injected through the RAY_ADDRESS env var at spawn (the training CLI has no --ray_address flag). Not stored in params/args: params keys are CLI flag names that end up on the command line, and args is the command line assembled at creation; the address goes through the env channel. */
   rayAddress?: string;
@@ -2214,6 +2214,8 @@ async function serverStopTraining(
 /** Assembles task fields into full spawn args; trainArgs is the only source of args (called once at creation) */
 function buildTrainArgs(task: Omit<TrainTask, 'args' | 'status' | 'startedAt' | 'log' | 'metrics'>): string[] {
   const nproc = task.gpus?.length ?? task.gpuCount ?? 0;
+  /* The card count is the trainer's pure data-parallel layout (--parallel_spec dpN). A layout already named in params or extraArgs (the parallel planner writes it there) sizes the trainer itself and wins: passing both is a conflicting --parallel_spec. */
+  const layoutNamed = Boolean(task.params.parallel_spec) || /(^|\s)--parallel_spec(\s|=)/.test(task.extraArgs ?? '');
   return [
     '-m', `swift.dev.cli.${task.taskType}`,
     '--model', task.model,
@@ -2221,7 +2223,7 @@ function buildTrainArgs(task: Omit<TrainTask, 'args' | 'status' | 'startedAt' | 
     ...(task.valDatasets?.length ? ['--val_dataset', ...task.valDatasets] : []),
     '--tuner', task.tuner,
     ...(task.plugins.length ? ['--external_plugins', ...task.plugins] : []),
-    ...(nproc > 1 ? ['--nproc_per_node', String(nproc)] : []),
+    ...(nproc > 1 && !layoutNamed ? ['--parallel_spec', `dp${nproc}`] : []),
     /* params keys are CLI flag names; empty strings and explicit false produce no flag (the default is used). A value containing spaces means multiple values of a List[str] flag (e.g. --teacher_model A B; the frontend joins several teachers with spaces into one string) and is split into separate argv tokens for HfArgumentParser's nargs; scalar flag values must not contain spaces. The remote endpoint goes through its dedicated injection slot (task-level params first, global preference as fallback; see remoteEndpointArgs). Run-location fields are only meaningful for their own mode (ray_exp_name serves ray): leftover values of another mode would produce tolerated but misleading flags. Same source as the page's field display conditions. */
     ...remoteEndpointArgs(task),
     ...Object.entries(task.params).flatMap(([k, v]) => {
@@ -4910,7 +4912,7 @@ function swiftApiPlugin(): Plugin {
             const body = await readJsonBody(req);
             const { id, model, engine, servedName, adapters, mergeLora } = startDeployTask(body);
             const port = Number(body.port) > 0 ? Number(body.port) : await pickFreePort(8100);
-            /* Two GPU allocation modes: local GPU picks go into CUDA_VISIBLE_DEVICES; cluster mode only declares a GPU count (remote resources are scheduled by the cluster, no local CUDA restriction). The authoritative entry for the GPU count is --nproc_per_node (DeviceGroup ranks in the sampler): Ray assigns N GPUs to the sampler actor accordingly, and the vLLM engine derives tensor parallelism from the actor's visible GPUs. Passing only --vllm_tensor_parallel_size does not work - it is merely an engine-level declaration and does not make Ray assign more GPUs; if the actor still gets one GPU, TP>1 is guaranteed to fail the assertion (visible devices 1 < local_world_size N). */
+            /* Two GPU allocation modes: local GPU picks go into CUDA_VISIBLE_DEVICES; cluster mode only declares a GPU count (remote resources are scheduled by the cluster, no local CUDA restriction). The authoritative entry for the card count is --parallel_spec (the sampler DeviceGroup's ranks: dp replicas x tp x pp must equal the cards): Ray assigns that many GPUs to the sampler actor accordingly, and the engine's tensor parallelism is the tp axis of the same spec. Passing only --vllm_tensor_parallel_size does not work - it is merely an engine-level declaration and does not make Ray assign more GPUs; if the actor still gets one GPU, TP>1 is guaranteed to fail the assertion (visible devices 1 < local_world_size N). */
             const gpus = Array.isArray(body.gpus)
               ? [...new Set(body.gpus.map(Number).filter((n) => Number.isInteger(n) && n >= 0))].sort(
                   (a, b) => a - b,
@@ -4987,7 +4989,13 @@ function swiftApiPlugin(): Plugin {
               /* Merge a single adapter into the weights: merged at startup, requests skip adapter routing */
               ...(mergeLora ? ['--merge_lora', 'true'] : []),
               '--port', String(port),
-              ...(nproc > 1 ? ['--nproc_per_node', String(nproc)] : []),
+              /* Card count and engine width form one layout (same rule as deploySpecFlags in src/api/deploy.ts): dp is the replica count, tp/pp the width of one engine worker, replicas x width = cards */
+              ...(nproc > 1
+                ? [
+                    '--parallel_spec',
+                    `dp${nproc / ((parallelTp ?? 1) * (parallelPp ?? 1))}${parallelTp ? `tp${parallelTp}` : ''}${parallelPp ? `pp${parallelPp}` : ''}`,
+                  ]
+                : []),
               /* An explicit address connects to an existing cluster; empty isolates a per-task cluster via RAY_TMPDIR */
               ...(rayAddress ? ['--ray_address', rayAddress] : []),
               /* Parallelism mapped per engine (same source as the frontend parallelFlags): emitted only when TP/PP > 1 or EP is enabled */

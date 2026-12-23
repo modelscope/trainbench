@@ -1820,7 +1820,7 @@ function pushTrainLog(task: TrainTask, line: string): void {
      v5 also prints rollout aggregates once per iteration instead of on every step line ('iteration 3  adv=...  reward=...'): they belong to the steps that follow, so they are held until the next step line. */
   const m = line.match(/step (\d+)(?:\/(\d+))?/);
   const position = line.match(/\[(\d+)\/(\d+)\]/);
-  const kv = /([A-Za-z_][\w/.\-]*)=([\d.]+(?:[eE][+-]?\d+)?)%?/g;
+  const kv = /([A-Za-z_][\w/.\-]*)=([+-]?[\d.]+(?:[eE][+-]?\d+)?)%?/g;
   if (line.includes('swift.dev') && !m && /^iteration \d+/.test(line.replace(/^\[[^\]]*\]\s*/, ''))) {
     /* Iteration-level aggregates: no step of their own, so they wait for the step line they describe */
     const held: Record<string, number> = {};

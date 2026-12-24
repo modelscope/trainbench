@@ -2,7 +2,7 @@
 
 import { useId, type KeyboardEvent, type MouseEvent } from 'react';
 import { neutral } from '@/theme/theme';
-import { formatYTicks, trainingStepTicks } from './chartTicks';
+import { chartBounds, formatYTicks, trainingStepTicks } from './chartTicks';
 
 /** Learning rates and other tiny values would print as 0.0000 */
 export function formatChartValue(v: number): string {
@@ -44,15 +44,9 @@ export function LineChart({
   /** The gradient id must come from useId, not the color. With var(--chart-1) a color-derived id becomes grad-var(--chart-1) and url(#...) resolves to nothing - a failed SVG fill reference falls back to black, filling the whole chart black. tsc and build cannot catch this. */
   const gradId = `chart-grad-${useId().replace(/:/g, '')}`;
 
-  if (points.length === 0) return null;
-
-  const xs = points.map((p) => p.x);
-  /* Threshold line merged into the y domain: the line always lands inside the chart (curve flattens when scores are far below, but the target stays visible) */
-  const ys = points.map((p) => p.y).concat(thresholdY !== undefined ? [thresholdY] : []);
-  const xMin = Math.min(...xs);
-  const xMax = Math.max(...xs);
-  const yMin = Math.min(...ys);
-  const yMax = Math.max(...ys);
+  const bounds = chartBounds([points], thresholdY);
+  if (!bounds) return null;
+  const { xMin, xMax, yMin, yMax } = bounds;
   const yPad = (yMax - yMin) * 0.12 || 0.1;
 
   const sx = (x: number) =>

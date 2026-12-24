@@ -259,12 +259,14 @@ export function TrainComparePage() {
 
   /* Per-task summary (final/min loss) */
   const summary = tasks.map((t) => {
-    const losses = t.metrics.map((m) => m.loss).filter((l): l is number => l !== undefined);
-    return {
-      t,
-      final: losses.at(-1),
-      min: losses.length ? Math.min(...losses) : undefined,
-    };
+    let final: number | undefined;
+    let min: number | undefined;
+    for (const { loss } of t.metrics) {
+      if (loss === undefined) continue;
+      final = loss;
+      min = Math.min(min ?? Infinity, loss);
+    }
+    return { t, final, min };
   });
 
   /* Guidance state when not enough tasks are selected or all are invalid */

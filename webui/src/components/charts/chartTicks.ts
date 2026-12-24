@@ -1,5 +1,24 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
+/** Scan each series in place. Spreading a long history into Math.min/max can exceed the argument limit. */
+export function chartBounds(series: Array<Array<{ x: number; y: number }>>, thresholdY?: number) {
+  let xMin = Infinity;
+  let xMax = -Infinity;
+  let yMin = thresholdY ?? Infinity;
+  let yMax = thresholdY ?? -Infinity;
+  let hasPoints = false;
+  for (const points of series) {
+    for (const { x, y } of points) {
+      hasPoints = true;
+      xMin = Math.min(xMin, x);
+      xMax = Math.max(xMax, x);
+      yMin = Math.min(yMin, y);
+      yMax = Math.max(yMax, y);
+    }
+  }
+  return hasPoints ? { xMin, xMax, yMin, yMax } : null;
+}
+
 /** Round the positions with the labels so each training step appears at most once. */
 export function trainingStepTicks(min: number, max: number): number[] {
   const ticks = Array.from({ length: 5 }, (_, i) => min + ((max - min) / 4) * i);

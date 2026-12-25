@@ -67,7 +67,14 @@ export function IterationsPanel({ s, trCtx }: { s: ResearchSession; trCtx: Panel
                 <tr key={it.index} className="align-top">
                   <td className="tabular">{it.index}</td>
                   <td className="font-mono text-[12.5px] break-all">{it.dataVersion ?? '—'}</td>
-                  <td className="font-mono text-[12.5px]">{it.trainTaskId ?? '—'}</td>
+                  <td className="font-mono text-[12.5px]">
+                    {it.trainTaskId ?? '—'}
+                    {it.evidence && (
+                      <div className="text-muted-foreground break-all" title={it.evidence.checkpoint}>
+                        {it.evidence.checkpoint.split('/').slice(-2).join('/')}
+                      </div>
+                    )}
+                  </td>
                   <td className="tabular">{typeof it.score === 'number' ? it.score.toFixed(4) : '—'}</td>
                   <td
                     className={

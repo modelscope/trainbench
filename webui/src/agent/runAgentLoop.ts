@@ -54,10 +54,11 @@ function trimHistoryForBudget(
   model: string,
   notice: (text: string) => void,
 ): ChatMessage[] {
-  if (estimateTokens(history, model) <= budgetTokens) return history;
+  let estimated = estimateTokens(history, model);
+  if (estimated <= budgetTokens) return history;
   const out = history.map((m) => ({ ...m }));
   let trimmed = 0;
-  for (let i = 0; i < out.length && estimateTokens(out, model) > budgetTokens; i++) {
+  for (let i = 0; i < out.length && estimated > budgetTokens; i++) {
     const m = out[i];
     /* Already-truncated results are not truncated again (head/tail of head/tail would leave only the note). The legacy zh marker is still recognized so old persisted sessions are not re-trimmed. */
     if (m.role !== 'tool' || m.content.length <= TRIM_MIN_CHARS || m.content.includes('budget trim:') || m.content.includes('预算截短：')) continue;
@@ -67,6 +68,13 @@ function trimHistoryForBudget(
       ...m,
       content: `${head}\n…(budget trim: about ${m.content.length - head.length - tail.length} characters in the middle omitted; the full content is in the conversation record and can be fetched again with a read tool using offset/limit)\n${tail}`,
     };
+    // The omission note can cost more tokens than the removed text.
+    const next = estimateTokens(out, model);
+    if (next >= estimated) {
+      out[i] = m;
+      continue;
+    }
+    estimated = next;
     trimmed += 1;
   }
   if (trimmed) {

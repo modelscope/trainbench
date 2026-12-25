@@ -127,7 +127,9 @@ available, and EvalScope run directory.
 When two runs use the same development questions, ask the agent how many
 answers improved or regressed. This requires an EvalScope version with
 `compare_runs`. Check how many questions matched before interpreting the
-result. A missing score is unknown, even when lower scores are better.
+result. If one answer could change the ranking, repeat the comparison within
+your budget and report any reversal. A missing score is unknown, even when
+lower scores are better.
 
 ## Skills
 

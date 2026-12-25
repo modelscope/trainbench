@@ -30,6 +30,8 @@ export interface ResearchIteration {
   dataVersion?: string;
   trainTaskId?: string;
   evalTaskId?: string;
+  /** Recorded by the watcher from a completed checkpoint evaluation. */
+  evidence?: { checkpoint: string; runDir: string; metric: string; num?: number };
   score?: number;
   note?: string;
   /** Watcher dedup field: names of checkpoints already evaluated in parallel mode (echoed as-is when the group is returned) */

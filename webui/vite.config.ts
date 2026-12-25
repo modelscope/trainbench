@@ -1,5 +1,8 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
+import { listTrainCheckpoints, listTrainOutputs } from './server/checkpoints';
+import { preserveResearchResult, readEvalReport, researchMetric } from './server/evalReport';
+import type { ResearchIteration } from './src/api/research';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
@@ -1293,7 +1296,9 @@ interface EvalTask {
   outputDir: string;
   resultJsonl: string;
   /** Per-dataset report lines read back from resultJsonl after completion */
-  report?: { dataset: string; rows: unknown[] }[];
+  report?: ReturnType<typeof readEvalReport>;
+  /** Training task whose checkpoint was submitted by the research watcher. */
+  trainTaskId?: string;
   /* Local direct-eval mode (used by the research watcher / agent): --model base + --adapters checkpoint, no server and no port. When set, the eval_url/api key path is bypassed. */
   local?: { model: string; adapters?: string[]; gpus?: number[] };
   /* Gateway form: the model under test is an OpenAI-compatible endpoint the caller names, optionally with a twinkle:// LoRA adapter sent as adapter_uri. No models.json entry is involved, so a visitor can score their own remote checkpoint with their own token. */
@@ -1318,23 +1323,6 @@ const convKeys = new Map<string, string>();
 function pushEvalLog(task: EvalTask, line: string): void {
   task.updatedAt = touchStamp();
   pushTaskLog(task, line);
-}
-
-/** Reads per-dataset reports from resultJsonl: one {Native: [row], ...} record per line (one line appended per dataset). The dataset name is taken from Native[0].dataset_name; there is no top-level dataset field, and pairing by items index would misalign when a failed dataset leaves no line. */
-function readEvalReport(file: string): { dataset: string; rows: unknown[] }[] {
-  try {
-    return readFileSync(file, 'utf-8')
-      .split('\n')
-      .filter(Boolean)
-      .map((l) => {
-        const rec = JSON.parse(l) as { Native?: Array<{ dataset_name?: string }> };
-        const rows = rec.Native ?? [];
-        return { dataset: rows[0]?.dataset_name ?? '', rows };
-      })
-      .filter((r) => r.dataset);
-  } catch {
-    return [];
-  }
 }
 
 function publicEvalTask(t: EvalTask) {
@@ -1414,6 +1402,8 @@ async function runEvalChain(task: EvalTask): Promise<void> {
       '--eval_dataset', item.dataset,
       ...(item.datasetArgs ? ['--eval_dataset_args', JSON.stringify(item.datasetArgs)] : []),
       '--eval_output_dir', task.outputDir,
+      // Research uses one dataset per task. Keep the run at the exact path recorded in the ledger.
+      ...(task.trainTaskId ? ['--extra_eval_args', JSON.stringify({ no_timestamp: true })] : []),
       '--result_jsonl', task.resultJsonl,
       ...(task.plugins?.length ? ['--external_plugins', ...task.plugins] : []),
       ...(item.limit ? ['--eval_limit', String(item.limit)] : []),
@@ -1464,7 +1454,12 @@ async function runEvalChain(task: EvalTask): Promise<void> {
   /* A stop may land between the last dataset's exit and this point: do not overwrite the already-decided terminal state */
   if (task.status === 'running') task.status = 'done';
   /* Reports of finished datasets are read back for any terminal state (including the part completed before a failure/stop) */
-  task.report = readEvalReport(task.resultJsonl);
+  try {
+    task.report = readEvalReport(task.resultJsonl, task.local);
+  } catch (error) {
+    pushEvalLog(task, `[TrainBench] Cannot verify evaluation report: ${String(error)}`);
+    if (task.status === 'done') task.status = 'failed';
+  }
   const { proc: _proc, log: _log, ...evalSnapshot } = task;
   /* The gateway credential never reaches history.json */
   recordHistory('eval', (evalSnapshot.remote
@@ -1908,7 +1903,7 @@ function writeTrainLineage(task: TrainTask): void {
   const remoteEndpoint = remote ? taskRemoteEndpoint(task) : null;
   const checkpoints = listTrainCheckpoints(task.outputDir).map((c) => ({
     name: c.name,
-    path: join(task.outputDir, c.name),
+    path: c.path,
     mtimeMs: c.mtimeMs,
     ...(remote ? { remote: true } : {}),
   }));
@@ -3192,21 +3187,6 @@ function adoptOrphanScriptTasks(): void {
 
 /* ============ Research: research sessions and supervision ============ A research session = an automated iteration loop after the main model converges on quantified pass criteria via the interview: while training runs the session is suspended and the watcher tracks task state transitions (training done -> automatic local direct eval of the checkpoint, failure -> wakeup with the log tail, lost -> resume hint); when the eval finishes the score is recorded in the iteration ledger and compared with the threshold, and all conclusions wait in the event queue for the conversation page to consume (taken = removed) - the main model, woken by the event, decides the next round of Challenger data or wraps up with a report. */
 
-interface ResearchIteration {
-  index: number;
-  /** Data version used for this round of training (workspace path or identifier) */
-  dataVersion?: string;
-  trainTaskId?: string;
-  evalTaskId?: string;
-  /** Checkpoint names already evaluated in parallel mode (prevents duplicate evals) */
-  evaluatedCkpt?: string;
-  /** Latest evaluated step recorded in during mode (prevents duplicate events) */
-  lastEvalStep?: number;
-  score?: number;
-  /** Model's note for this round: what changed and why */
-  note?: string;
-}
-
 /** Training config snapshot reused by start_train (copied from the task object when the first round attaches training) */
 interface ResearchTrainConfig {
   taskType: 'sft' | 'pt' | 'rl';
@@ -3451,18 +3431,6 @@ function researchScorePasses(score: number, plan: ResearchSession['evalPlan']): 
 }
 
 /** Checkpoints under the training output directory (v5 form v<N>-<timestamp>; checkpoint- prefix tolerated). Sorted by mtime descending; first = latest. */
-function listTrainCheckpoints(outputDir: string): Array<{ name: string; mtimeMs: number }> {
-  try {
-    return readdirSync(outputDir, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && (/^v\d+(-|$)/.test(d.name) || d.name.startsWith('checkpoint')))
-      .map((d) => ({ name: d.name, mtimeMs: statSync(join(outputDir, d.name)).mtimeMs }))
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
-  } catch {
-    return [];
-  }
-}
-
-/* Local training checkpoint list (one candidate source of the create-page model dropdown). Scanned live per request, not cached: ckpts appear and disappear with training and cleanup, so deleted ones drop from the dropdown without a refresh or invalidation; the scan is pure fs (hundreds of stats for dozens of tasks), millisecond-level. baseModel/tuner come from the task's lineage.json - a LoRA checkpoint needs its base model to be usable, and the page uses this to auto-fill the form. Remote tasks have no local ckpts to enumerate. */
 interface CkptEntry {
   path: string;
   taskId: string;
@@ -3494,32 +3462,13 @@ function scanLocalCheckpoints(): CkptEntry[] {
     const baseModel = typeof lineage.model === 'string' && lineage.model ? lineage.model : undefined;
     const tuner = typeof lineage.tuner === 'string' && lineage.tuner ? lineage.tuner : undefined;
     const outputDir = join(trainRoot, taskId, 'output');
-    for (const run of listTrainCheckpoints(outputDir)) {
-      const runDir = join(outputDir, run.name);
-      /* Legacy form: the run directory itself is the checkpoint; v5 form: list checkpoint-* inside the run */
-      const ckpts = run.name.startsWith('checkpoint')
-        ? [{ name: run.name, mtimeMs: run.mtimeMs, dir: runDir }]
-        : listTrainCheckpoints(runDir).map((c) => ({ ...c, dir: join(runDir, c.name) }));
-      for (const c of ckpts) {
-        let kind: 'lora' | 'full' | null = null;
-        try {
-          if (existsSync(join(c.dir, 'adapter_model.safetensors'))) kind = 'lora';
-          else if (existsSync(join(c.dir, 'config.json'))) kind = 'full';
-        } catch {
-          kind = null;
-        }
-        /* Neither present (mid-write / broken artifact): excluded from the dropdown */
-        if (!kind) continue;
-        out.push({
-          path: c.dir,
-          taskId,
-          name: c.name,
-          mtimeMs: c.mtimeMs,
-          kind,
-          ...(baseModel ? { baseModel } : {}),
-          ...(tuner ? { tuner } : {}),
-        });
-      }
+    for (const checkpoint of listTrainCheckpoints(outputDir)) {
+      out.push({
+        ...checkpoint,
+        taskId,
+        ...(baseModel ? { baseModel } : {}),
+        ...(tuner ? { tuner } : {}),
+      });
     }
   }
   return out.sort((a, b) => b.mtimeMs - a.mtimeMs);
@@ -3530,30 +3479,6 @@ function parseEvalDataset(raw: string): { name: string; subset?: string } {
   const m = raw.trim().match(/^(.+?)\s*[(（]([^()（）]+)[)）]\s*$/);
   if (m && m[1].trim()) return { name: m[1].trim(), subset: m[2].trim() };
   return { name: raw.trim() };
-}
-
-/** Extract the score from an eval report: within the dataset row, look up by metric name first, falling back to the row-level score */
-function extractEvalScore(
-  report: { dataset: string; rows: unknown[] }[] | undefined,
-  dataset: string,
-  metricName: string,
-): number | null {
-  for (const r of report ?? []) {
-    if (r.dataset !== dataset) continue;
-    for (const row of r.rows) {
-      const rec = row as { name?: unknown; score?: unknown; metrics?: Array<{ name?: unknown; score?: unknown }> };
-      for (const m of rec.metrics ?? []) {
-        if (String(m.name ?? '') === metricName && Number.isFinite(Number(m.score))) return Number(m.score);
-      }
-      if (
-        (metricName === 'score' || String(rec.name ?? '') === metricName) &&
-        Number.isFinite(Number(rec.score))
-      ) {
-        return Number(rec.score);
-      }
-    }
-  }
-  return null;
 }
 
 /** during mode: parse `step N  eval: {'metric': v, ...}` lines from the training log */
@@ -3570,10 +3495,16 @@ function parseDuringEvalScores(log: string[], metricName: string): Array<{ step:
   return out;
 }
 
+function latestResearchCheckpoint(task: TrainTask) {
+  const kind = task.tuner === 'full' ? 'full' : 'lora';
+  return listTrainCheckpoints(task.outputDir).find((c) => c.kind === kind);
+}
+
 /* Research evaluation launch. Local form: base + adapter spawn swift eval directly (no server, no port). Gateway form (remote set): the checkpoint is a twinkle:// URI on the server, scored through the same gateway with adapter_uri. */
 function startResearchEval(
   session: ResearchSession,
-  adapters: string,
+  train: TrainTask,
+  checkpoint: Pick<CkptEntry, 'path' | 'kind'> | null,
   gpus?: number[],
   remote?: { baseUrl: string; apiKey: string; model: string; adapterUri: string },
 ): string {
@@ -3583,11 +3514,13 @@ function startResearchEval(
   /* Structured dataset identity: the 'name (subset)' annotation from interview free text is split into the registered name + subset_list passed through (--eval_dataset_args) - stripping the annotation loses semantics (stripping release_v6 from live_code_bench evaluates the frozen lite default) and score extraction would not match the original name. Launch and score extraction share parseEvalDataset for one normalization. */
   const parsed = parseEvalDataset(session.evalPlan.metric.dataset);
   const datasetArgs = parsed.subset ? { [parsed.name]: { subset_list: [parsed.subset] } } : undefined;
+  const model = remote?.model || (checkpoint?.kind === 'full' ? checkpoint.path : train.model || session.baseModel);
   const task: EvalTask = {
     id,
     modelId: `research:${session.id}`,
+    trainTaskId: train.id,
     name: `研究 ${session.id.slice(-6)} · ${parsed.name}${parsed.subset ? ` (${parsed.subset})` : ''}`,
-    model: remote?.model || session.baseModel,
+    model,
     baseUrl: remote ? twinkleOpenAiBase(remote.baseUrl) : '',
     items: [
       {
@@ -3604,7 +3537,7 @@ function startResearchEval(
     resultJsonl: join(dir, 'results.jsonl'),
     ...(remote
       ? { remote: { baseUrl: remote.baseUrl.replace(/\/+$/, ''), apiKey: remote.apiKey, model: remote.model, adapterUri: remote.adapterUri } }
-      : { local: { model: session.baseModel, adapters: [adapters], ...(gpus?.length ? { gpus } : {}) } }),
+      : { local: { model, ...(checkpoint?.kind === 'lora' ? { adapters: [checkpoint.path] } : {}), ...(gpus?.length ? { gpus } : {}) } }),
     ...(session.owner ? { owner: session.owner } : {}),
   };
   evalTasks.set(id, task);
@@ -3665,7 +3598,7 @@ async function watchResearchStall(session: ResearchSession): Promise<void> {
 }
 
 async function watchResearchTrain(session: ResearchSession): Promise<void> {
-  const it = [...session.iterations].reverse().find((x) => x.trainTaskId);
+  const it = session.iterations.at(-1);
   if (!it?.trainTaskId) return;
   /* Task form guard: trainTaskId is not necessarily a start_train task. PENDING* are placeholders for tasks not actually started while the model does bookkeeping (a real stall is covered by the stall sentinel); script-* are training run via run_script - scripts have their own event surface (exit callback pushes a script event; restart adoption goes through adoptOrphanScriptTasks from on-disk meta.json) and are never found in trainTasks, so every tick would falsely report 'lost' and bounce the session back to deciding idle. Lookup, failure attribution and automatic eval transition only apply to the start_train form. */
   if (it.trainTaskId.startsWith('PENDING') || it.trainTaskId.startsWith('script-')) return;
@@ -3753,14 +3686,13 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
   /* parallel needs a local card and locally enumerated checkpoints: a remote run has neither */
   if (task.status === 'running' && session.evalPlan.mode === 'parallel' && task.params.mode !== 'remote') {
     /* parallel: start an eval in parallel when there is a new checkpoint and a free GPU (interim info; the decision still comes from the final eval) */
-    const ckpts = listTrainCheckpoints(task.outputDir);
-    const latest = ckpts[0];
+    const latest = latestResearchCheckpoint(task);
     if (latest && latest.name !== it.evaluatedCkpt) {
       const gpus = await queryGpus();
       const busy = new Set(task.gpus ?? []);
       const free = gpus.find((g) => !busy.has(g.index) && g.used < 1000);
       if (free) {
-        const evalId = startResearchEval(session, join(task.outputDir, latest.name), [free.index]);
+        const evalId = startResearchEval(session, task, latest, [free.index]);
         await mutateResearch(session.id, (s) => {
           const target = s.iterations.find((x) => x.index === it.index);
           if (target) {
@@ -3831,7 +3763,7 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
       await block(`迭代 ${it.index} 训练完成，但 server 侧 run ${task.remoteRunId} 没有 checkpoint。检查 save 配置后决定重跑或上报用户。`);
       return;
     }
-    const remoteEvalId = startResearchEval(session, '', undefined, {
+    const remoteEvalId = startResearchEval(session, task, null, undefined, {
       baseUrl: endpoint.baseUrl,
       apiKey: endpoint.apiKey,
       /* The gateway routes on the resident base model and applies the adapter from adapter_uri */
@@ -3850,20 +3782,19 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
     );
     return;
   }
-  const ckpts = listTrainCheckpoints(task.outputDir);
-  const latest = ckpts[0];
+  const latest = latestResearchCheckpoint(task);
   if (!latest) {
     await pushResearchEvent(
       session.id,
       'no-checkpoint',
-      `训练完成但 output 下没有 checkpoint 目录（${task.outputDir}），无法自动评测。检查 save 配置后决定重跑或上报用户。`,
+      `训练完成但未找到可评测的 ${task.tuner} 检查点（${task.outputDir}），无法自动评测。检查 save 配置后决定重跑或上报用户。`,
     );
     await mutateResearch(session.id, (s) => {
       s.status = 'deciding';
     });
     return;
   }
-  const evalId = startResearchEval(session, join(task.outputDir, latest.name));
+  const evalId = startResearchEval(session, task, latest, task.gpus);
   await mutateResearch(session.id, (s) => {
     const target = s.iterations.find((x) => x.index === it.index);
     if (target) target.evalTaskId = evalId;
@@ -3877,7 +3808,7 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
 }
 
 async function watchResearchEval(session: ResearchSession): Promise<void> {
-  const it = [...session.iterations].reverse().find((x) => x.evalTaskId);
+  const it = session.iterations.at(-1);
   if (!it?.evalTaskId) return;
   /* Form guard same as watchResearchTrain: PENDING* placeholders and script-* script forms are not the lookup watcher's job */
   if (it.evalTaskId.startsWith('PENDING') || it.evalTaskId.startsWith('script-')) return;
@@ -3896,7 +3827,7 @@ async function watchResearchEval(session: ResearchSession): Promise<void> {
     });
     return;
   }
-  if (task.status === 'failed') {
+  if (task.status === 'failed' || task.status === 'stopped') {
     const tail = task.log.slice(-8).join('\n');
     await pushResearchEvent(
       session.id,
@@ -3909,35 +3840,52 @@ async function watchResearchEval(session: ResearchSession): Promise<void> {
     return;
   }
   if (task.status !== 'done') return;
-  const score = extractEvalScore(task.report, parseEvalDataset(session.evalPlan.metric.dataset).name, session.evalPlan.metric.metricName);
-  await finalizeResearchIteration(session, it.index, score, '评测完成');
+  const { metric, direction } = session.evalPlan;
+  const result = researchMetric(task.report, parseEvalDataset(metric.dataset).name, metric.metricName, direction);
+  const checkpoint = task.local?.adapters?.[0] ?? task.local?.model ?? task.remote?.adapterUri;
+  if (!result || !checkpoint || !it.trainTaskId || task.trainTaskId !== it.trainTaskId || task.modelId !== `research:${session.id}`) {
+    await finalizeResearchIteration(session, it.index, null, `评测 ${task.id} 缺少唯一、完整且与本轮匹配的结果`);
+    return;
+  }
+  const evidence = { checkpoint, runDir: task.outputDir, metric: result.metric, num: result.num };
+  const label = `评测完成（${metric.dataset} · ${result.metric}${result.num ? ` · n=${result.num}` : ''}，checkpoint=${checkpoint}，runDir=${task.outputDir}）`;
+  await finalizeResearchIteration(session, it.index, result.score, label, evidence);
 }
 
-/** Closing one iteration: record the score, compare with the threshold, decide the outcome (pass / iterate / report budget exhausted) */
 async function finalizeResearchIteration(
   session: ResearchSession,
   index: number,
   score: number | null,
   label: string,
+  evidence?: ResearchIteration['evidence'],
 ): Promise<void> {
   if (score === null || !Number.isFinite(score)) {
     await pushResearchEvent(
       session.id,
       'score-miss',
-      `${label}，但报告里解析不到 ${session.evalPlan.metric.metricName}（数据集 ${session.evalPlan.metric.dataset}）。核对 metric 名（可读评测任务日志与报告），修正后重评或换指标。`,
+      `${label}，无法确认 ${session.evalPlan.metric.dataset} 的 ${session.evalPlan.metric.metricName}。核对任务、指标名称和方向、样本覆盖后重评，不要填入估计分数。`,
     );
     await mutateResearch(session.id, (s) => {
       s.status = 'deciding';
     });
     return;
   }
-  const prev = [...session.iterations].reverse().slice(1).find((x) => x.score !== undefined)?.score;
+  const prev = [...session.iterations].reverse().slice(1).find((x) =>
+    x.score !== undefined && (!evidence || x.evidence?.metric === evidence.metric),
+  )?.score;
   const delta =
     prev !== undefined ? `（较上一有分迭代 ${Number((score - prev).toPrecision(4)) >= 0 ? '+' : ''}${Number((score - prev).toPrecision(4))}）` : '';
+  const current = session.iterations.at(-1);
+  let recorded = false;
   await mutateResearch(session.id, (s) => {
-    const target = s.iterations.find((x) => x.index === index);
-    if (target) target.score = score;
+    const target = s.iterations.at(-1);
+    if (!target || target.index !== index || target.trainTaskId !== current?.trainTaskId ||
+        target.evalTaskId !== current?.evalTaskId || s.status !== session.status) return;
+    recorded = true;
+    target.score = score;
+    target.evidence = evidence;
   });
+  if (!recorded) return;
   if (researchScorePasses(score, session.evalPlan)) {
     const saveReminder = scriptSaveReminder(session.id);
     await pushResearchEvent(
@@ -3968,7 +3916,7 @@ async function finalizeResearchIteration(
   await pushResearchEvent(
     session.id,
     'fail',
-    `${label}：${session.evalPlan.metric.metricName} = ${score}${delta}，未达阈值 ${session.evalPlan.threshold}（预算 ${usedIter}/${session.budget.maxIterations}）。分析失败案例、用 Challenger 组件生成下一版数据（评测集不可读），然后 start_train 下一轮，并用 update_research 记录迭代 note。`,
+    `${label}：${session.evalPlan.metric.metricName} = ${score}${delta}，未达阈值 ${session.evalPlan.threshold}（预算 ${usedIter}/${session.budget.maxIterations}）。检查汇总证据，记录下一轮可验证的假设，或说明停止理由。禁止读取评测题目和答案。`,
   );
   await mutateResearch(session.id, (s) => {
     s.status = 'deciding';
@@ -6770,7 +6718,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               }
               return;
             }
-            const ckpts = listTrainCheckpoints(task.outputDir).map((c) => ({ ...c, path: join(task.outputDir, c.name) }));
+            const ckpts = listTrainCheckpoints(task.outputDir);
             const latest = ckpts[0];
             res.setHeader('Content-Type', 'application/json');
             res.end(
@@ -6860,7 +6808,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               }
               return;
             }
-            const ckpts = listTrainCheckpoints(task.outputDir);
+            const ckpts = listTrainOutputs(task.outputDir);
             const victims = ckpts.slice(keep);
             if (!victims.length) {
               res.setHeader('Content-Type', 'application/json');
@@ -7719,7 +7667,7 @@ if (req.method === 'POST' && !seg0) {
                     ...(typeof x.trainTaskId === 'string' && x.trainTaskId ? { trainTaskId: x.trainTaskId } : {}),
                     ...(typeof x.evalTaskId === 'string' && x.evalTaskId ? { evalTaskId: x.evalTaskId } : {}),
                     ...(typeof x.note === 'string' && x.note ? { note: x.note } : {}),
-                    ...(Number.isFinite(Number(x.score)) ? { score: Number(x.score) } : {}),
+                    ...(typeof x.score === 'number' && Number.isFinite(x.score) ? { score: x.score } : {}),
                     /* Watcher dedupe fields (parallel: which ckpt was scored; during: which step was recorded): a PATCH returning the whole object must pass them through unchanged, or the watcher will score the same checkpoint/step twice. */
                     ...(typeof x.evaluatedCkpt === 'string' && x.evaluatedCkpt ? { evaluatedCkpt: x.evaluatedCkpt } : {}),
                     ...(Number.isFinite(Number(x.lastEvalStep)) ? { lastEvalStep: Number(x.lastEvalStep) } : {}),
@@ -7754,6 +7702,9 @@ if (req.method === 'POST' && !seg0) {
               };
               for (const it of s.iterations) {
                 const prev = prevByIndex.get(it.index);
+                if (s.evalPlan.metric.kind === 'evalscope' && s.evalPlan.mode !== 'during') {
+                  preserveResearchResult(it, prev);
+                }
                 if (typeof it.score !== 'number' || (prev && prev.score === it.score)) continue;
                 const threshold = s.evalPlan.threshold;
                 const verdict = Number.isFinite(threshold)

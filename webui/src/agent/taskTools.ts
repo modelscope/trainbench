@@ -47,9 +47,10 @@ const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 function evalTaskLine(t: EvalTaskInfo): string {
   const head = `- ${t.id} · ${t.status} · ${t.name ?? t.modelId}`;
   const scores = (t.report ?? [])
-    .map((r) => `${r.dataset}: ${r.rows.find((x) => x.score !== undefined)?.score ?? '?'}`)
+    .map((r) => `${r.dataset}: ${r.rows.length === 1 ? r.rows[0].score ?? '?' : '?'}`)
     .join(', ');
-  return scores ? `${head} - ${scores} (report ${t.resultJsonl})` : head;
+  const target = t.trainTaskId && t.local ? ` (train=${t.trainTaskId}, checkpoint=${t.local.adapters?.[0] ?? t.local.model}, runDir=${t.outputDir})` : '';
+  return scores ? `${head}${target} - ${scores} (report ${t.resultJsonl})` : head + target;
 }
 
 export interface CreatedLink {

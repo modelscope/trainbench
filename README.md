@@ -116,6 +116,21 @@ for the full walkthrough.
   only in the browser session. Task status colors and the dark workflow canvas
   remain unchanged.
 
+### Check which model earned a score
+
+For a checkpoint evaluation, ask Auto Research to use `score` for the benchmark’s
+primary metric. To track a specific metric, give its exact key, such as
+`accuracy:mean`. Open the research record to see the checkpoint beside each
+training task. The completion event includes the metric, sample count when
+available, and EvalScope run directory.
+
+When two runs use the same development questions, ask the agent how many
+answers improved or regressed. This requires an EvalScope version with
+`compare_runs`. Check how many questions matched before interpreting the
+result. If one answer could change the ranking, repeat the comparison within
+your budget and report any reversal. A missing score is unknown, even when
+lower scores are better.
+
 ## Skills
 
 The chat agent can load skills — instruction documents that teach it how to

@@ -8,7 +8,7 @@ export function composeWakeupMessage(s: ResearchSession, events: ResearchSession
   return [
     `[Auto Research wakeup] Auto Research session ${s.id} - ${s.goal}`,
     ...events.map((e) => `- [${e.kind}] ${e.text}`),
-    'Decide by the Auto Research guide: read the latest session before touching Auto Research records; if the target is not met, continue with Challenger iteration or resume, and ask the user directly when a decision is theirs to make.',
+    'Decide by the Auto Research guide: read the latest session before touching Auto Research records; check the evidence and remaining budget before continuing. Stop when the budget is exhausted. Ask the user when a decision is theirs to make.',
   ].join('\n');
 }
 

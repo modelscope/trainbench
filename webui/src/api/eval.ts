@@ -64,6 +64,7 @@ export interface EvalTaskInfo {
   updatedAt?: string;
   outputDir: string;
   resultJsonl: string;
+  trainTaskId?: string;
   /** Per-dataset report rows after completion */
   report?: { dataset: string; rows: EvalReportRow[] }[];
   /** Plugin sources (--external_plugins), registered in plugins.json */
@@ -80,12 +81,12 @@ export function splitEvalName(label: string): [string, string] | null {
   return parts.length === 3 && parts[0] === 'Auto Research' ? [parts[1], parts[2]] : null;
 }
 
-/** Display value of the model under test: manual evals (api mode) = the deployment instance name (modelId is the served-name, identical to the actual --model value); research auto evals (modelId prefixed research:, local direct eval) = 'base · checkpoint basename' -- the internal routing key is not user-facing, the real subject is the base with a LoRA checkpoint; with no checkpoint (full base) only the base name shows. */
+/** Different training tasks often produce adapters with the same checkpoint basename. */
 export function evalUnderTestLabel(info: EvalTaskInfo): string {
   if (!info.modelId.startsWith('research:')) return info.modelId;
   const ckpt = info.local?.adapters?.[0];
-  const base = ckpt ? ckpt.split('/').pop() || ckpt : undefined;
-  return base ? `${info.model} · ${base}` : info.model;
+  if (!ckpt) return info.model;
+  return [info.model, info.trainTaskId, ckpt.split('/').pop()].filter(Boolean).join(' · ');
 }
 
 /** EvalScope dataset registry (207 benchmarks, cached by the server) */

@@ -1196,18 +1196,7 @@ export function ChatPage() {
     const { base: basePrompt, research: researchPrompt } = resolvePersona(settings.systemPrompts);
     const persona = (code ? researchPrompt : basePrompt).trim();
 
-    /* Lessons learned are always injected (research/code modes): the first 60 lines of workspace/EXPERIMENTS.md (entries are prepended, newest first). Cross-session failure root causes rely on neither model memory nor conversation summaries: summaries are lossy, while system injection is present verbatim every turn (compressHistory only compresses the dialogue itself). A missing file is skipped silently; the guide teaches the model to create it after the first mistake */
-    let lessonsSystem = '';
-    if (code || research) {
-      try {
-        const r = await fsTool({ op: 'read', path: 'EXPERIMENTS.md', root: 'workspace', limit: 60 });
-        const c = (r.content ?? '').trim();
-        if (c) lessonsSystem = `## Past experiments and pitfalls (head of workspace/EXPERIMENTS.md, newest first; read the whole file with read_file for older entries)\n${c}`;
-      } catch {
-        /* File missing or unreadable: no lessons to inject */
-      }
-    }
-
+    /* Lessons (head of workspace/EXPERIMENTS.md) are injected by the shared turn core at the tail of the history on every turn, page turns included - a second copy in the system blocks would double the tokens and its mid-prefix position would break prefix caching on every EXPERIMENTS.md edit */
     /* A selected LoRA is the model under test: the workbench persona, guides, skills and tools describe the assistant operating this workbench and would answer for it (a self-cognition model asked who it is introduces itself as the workbench assistant), so none of them travel while a LoRA is selected. The visitor's own base system prompt stays - that is their choice for the test. */
     const testingLora = !compare && !!activeLora;
     const systemBlocks = [
@@ -1218,7 +1207,6 @@ export function ChatPage() {
       ...(code ? [RESEARCH_GUIDANCE] : []),
       /* Research guide: always present in research mode (interview stage) or when the conversation is bound to a research session (loop stage) */
       ...((code || research) ? [RESEARCH_GUIDE] : []),
-      ...(lessonsSystem ? [lessonsSystem] : []),
       /* Workbench assistant context: only when the conversation is with the assistant itself, not with a LoRA under test */
       ...(testingLora ? [] : [HOME_SYSTEM, WORKBENCH_GUIDE]),
       /* Skill docs are always injected on the home page (same role as task tools: inherent workbench context) */

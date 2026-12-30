@@ -7740,8 +7740,8 @@ if (req.method === 'POST' && !seg0) {
             let prevStatus: ResearchSession['status'] | undefined;
             const updated = await mutateResearch(seg0, (s) => {
               prevStatus = s.status;
-              /* Iteration snapshot before applying: at the end of the callback this identifies the score newly recorded by this PATCH (for the event history) */
-              const prevIters = s.iterations;
+              /* Iteration snapshot before applying: at the end of the callback this identifies the score newly recorded by this PATCH (for the event history). A per-field copy, not the array reference - the upsert branch merges in place via Object.assign, so a shared reference would compare the new score against itself and never record a scoring event */
+              const prevIters = s.iterations.map((it) => ({ ...it }));
               /* Rebinding the wake-up binding: research is often continued in a new session/column, so the binding follows the latest maintenance action (the update_research tool automatically attaches the current conv/model) and events are not delivered to an abandoned old session — the very shape of 'research stalls and can only be continued manually' */
               if (typeof body.convId === 'string' && body.convId.trim()) s.convId = body.convId.trim();
               if (typeof body.modelId === 'string' && body.modelId.trim()) s.modelId = body.modelId.trim();

@@ -66,16 +66,18 @@ const POLL_GUARD_MAX = 4;
 function pollSignature(call: ToolCall): string | null {
   if (call.name === 'read_script_log' || call.name === 'read_task_log') {
     try {
-      const a = JSON.parse(call.arguments || '{}') as { task_id?: string };
-      return `${call.name}:${a.task_id ?? ''}`;
+      /* Addressing follows each tool's real schema: read_script_log by task_id, read_task_log by (type, id) - logs of different tasks must not collapse into one signature */
+      const a = JSON.parse(call.arguments || '{}') as { task_id?: string; type?: string; id?: string };
+      const target = call.name === 'read_task_log' ? `${a.type ?? ''}:${a.id ?? ''}` : (a.task_id ?? '');
+      return `${call.name}:${target}`;
     } catch {
       return `${call.name}:?`;
     }
   }
   if (call.name === 'shell') {
     try {
-      const a = JSON.parse(call.arguments || '{}') as { command?: string };
-      const cmd = String(a.command ?? '').replace(/\s+/g, ' ').trim();
+      const a = JSON.parse(call.arguments || '{}') as { cmd?: string };
+      const cmd = String(a.cmd ?? '').replace(/\s+/g, ' ').trim();
       return cmd ? `shell:${cmd}` : null;
     } catch {
       return null;
@@ -219,7 +221,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<void> {
       let pollGuardTripped = false;
       for (const call of toolCalls) {
         /* Stop semantics: a tool already executing runs to completion (cutting a write mid-way is worse), but the unstarted ones in the same batch no longer run - a placeholder result keeps tool_calls and tool messages paired (a dangling tool_call makes the continuation request rejected under the OpenAI protocol). */
-        const guardSig = pollGuardTripped ? pollSignature(call) : pollSignature(call);
+        const guardSig = pollSignature(call);
         const guardCount = guardSig ? (pollCounts.get(guardSig) ?? 0) + 1 : 0;
         if (guardSig) pollCounts.set(guardSig, guardCount);
         if (guardSig && (pollGuardTripped || guardCount > POLL_GUARD_MAX)) {

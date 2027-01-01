@@ -27,3 +27,25 @@ export function apiFetch(input: string, init?: RequestInit): Promise<Response> {
   if (!headers.has('x-swift-api-key')) headers.set('x-swift-api-key', key);
   return fetch(input, { ...init, headers });
 }
+
+/** Hosted gateways (ModelScope Studio's FC ingress) reject DELETE/PATCH with 403 "unauthorized
+ * method" before the request reaches the app. In the browser, rewrite those same-origin /api calls
+ * to POST + x-http-method-override; the backend restores the real method before routing. Installed
+ * once at boot; the node/headless runner talks to the local server directly and is untouched. */
+export function installGatewayFetchCompat(): void {
+  if (typeof window === 'undefined') return;
+  const globals = globalThis as { __TRAINBENCH_METHOD_COMPAT__?: boolean };
+  if (globals.__TRAINBENCH_METHOD_COMPAT__) return;
+  globals.__TRAINBENCH_METHOD_COMPAT__ = true;
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = ((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (!url.startsWith('/api/') || (method !== 'DELETE' && method !== 'PATCH')) return nativeFetch(input, init);
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    headers.set('x-http-method-override', method);
+    return input instanceof Request
+      ? nativeFetch(new Request(input, { method: 'POST', headers }))
+      : nativeFetch(input, { ...init, method: 'POST', headers });
+  }) as typeof fetch;
+}

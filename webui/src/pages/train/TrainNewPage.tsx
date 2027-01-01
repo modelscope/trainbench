@@ -109,18 +109,20 @@ export function TrainNewPage() {
   }, [taskType, rlType]);
   const [gpuSel, setGpuSel] = useState<GpuSelection>(EMPTY_GPU_SELECTION);
   /* Online RL dual-group GPU assignment (actor/sampler); groups is the raw comma-separated string, parsed in the derived function */
-  const [rlPlacement, setRlPlacement] = useState<RlPlacement>({ placement: 'disaggregated', groups: '' });
+  const [rlPlacement, setRlPlacement] = useState<RlPlacement>({ placement: 'standalone', groups: '' });
   /* Parallel plan (adjusted in the GPU & sharding modal, written back live to the command preview and submission); default = pure DP on transformers */
   const [plan, setPlan] = useState<ParallelPlan>(defaultPlan());
   /* Reward rule-name registry (decides whether an orm/prm entry is a rule name or a model id, i.e. whether it occupies a group) */
   const [ormRules, setOrmRules] = useState<{ orm: string[]; prm: string[] }>({ orm: [], prm: [] });
   const [submitting, setSubmitting] = useState(false);
-  /** Catalog part of the model candidates (registry + local ckpts); the remote list is merged on top */
+  /** Catalog part of the model candidates (registry + local ckpts); remote mode replaces it with the server list. */
   const [baseModelOptions, setBaseModelOptions] = useState<SearchOption[]>([]);
-  /* Expo: the models the remote twinkle-server can train sit on top of the dropdown, so a visitor
-     picks one without typing. Needs the visitor's token (sent in a header, never stored server-side). */
+  /* Remote mode is authoritative for the model picker: expo is always remote, and a normal run becomes
+     remote as soon as its mode field is selected. While the capability list loads (or if it fails), the
+     Hub picker stays empty instead of briefly offering models the server cannot train. */
+  const isRemoteMode = launch === 'expo' || params.mode === 'remote';
   const sessionToken = token && token !== '***' ? token : '';
-  const remoteListingEnabled = (launch === 'expo' || params.mode === 'remote') && (launch !== 'expo' || !!sessionToken);
+  const remoteListingEnabled = isRemoteMode && (launch !== 'expo' || !!sessionToken);
   const remoteListingToken = typeof params.server_api_key === 'string' ? params.server_api_key : sessionToken;
   const remoteListingBase = typeof params.server_base_url === 'string' ? params.server_base_url : settings.serverBaseUrl;
   const remoteModels = useRemoteModels(remoteListingEnabled, {
@@ -128,14 +130,9 @@ export function TrainNewPage() {
     base: remoteListingBase,
   });
   const modelOptions = useMemo<SearchOption[]>(() => {
-    if (!remoteModels.length) return baseModelOptions;
-    /* Remote models first; the same id further down the catalog list is dropped */
-    const remote = new Set(remoteModels);
-    return [
-      ...remoteModels.map((id) => ({ value: id, group: 'hub' as const, badge: 'Base', hint: t('tn.remoteModel') })),
-      ...baseModelOptions.filter((o) => !remote.has(o.value)),
-    ];
-  }, [baseModelOptions, remoteModels, t]);
+    if (!isRemoteMode) return baseModelOptions;
+    return remoteModels.map((id) => ({ value: id, group: 'hub' as const, badge: 'Base', hint: t('tn.remoteModel') }));
+  }, [baseModelOptions, isRemoteMode, remoteModels, t]);
   /* Local training checkpoints: a picked one lands on model/adapters through this hook. */
   const ckptField = useCkptModelField(setModel, (path) => setParam('adapters', path));
   /* Local LoRA checkpoints, offered as --adapters candidates: "pick an adapter" is how a user says "continue training this LoRA" without knowing the flag */
@@ -418,7 +415,6 @@ export function TrainNewPage() {
   }, [launch, token, params.mode, settings.serverBaseUrl, settingsLoaded]);
 
   /* Run location drives GPU allocation: local (default) = pick local GPUs / declare card count; ray = declare count only (actual placement by the ray scheduler; local CUDA_VISIBLE_DEVICES doesn't apply); remote (Twinkle Server) = training runs on the remote server, no local GPUs to assign, whole group hidden. */
-  const isRemoteMode = params.mode === 'remote';
   /* remote trains LoRA only (the server rejects the rest on /api/train): the tuner dropdown offers LoRA
      alone and a tuner carried over from a local/ray form or a template is reset to lora */
   useEffect(() => {
@@ -485,8 +481,8 @@ export function TrainNewPage() {
   /* Fallback shape when the segment string mismatches or is empty (training group takes the remainder, 1 card per other segment): the group list always takes the full structure, otherwise the modal and segment-count validation drift with the degraded list; the mismatch is repaired by the reset effect below */
   const fallbackInfo: RlPlacementInfo = {
     valid: false,
-    actorCards: Math.max(1, totalGpus - (rlPlacement.placement === 'disaggregated' ? 1 : 0)),
-    samplerCards: rlPlacement.placement === 'disaggregated' ? 1 : 0,
+    actorCards: Math.max(1, totalGpus - (rlPlacement.placement === 'standalone' ? 1 : 0)),
+    samplerCards: rlPlacement.placement === 'standalone' ? 1 : 0,
     auxSegments: [],
     auxCards: 0,
     totalCards: totalGpus,
@@ -505,7 +501,7 @@ export function TrainNewPage() {
   });
   /* Under remote the parallel layout is owned entirely by the server-side deployment config (the CLI's build_dp_mesh only serves local/ray; auxiliary specs are rejected fail-loud under remote). Parallel-plan flags never enter a remote command, and plan state restores as-is when switching back to local. */
   const planFlagMap = isRemoteMode ? {} : planFlags(plan, groups);
-  /* Physical segment count the user must fill (RlGpuPlanner alignment check): colocate = 1 training segment, disaggregated = train + sampler; auxiliary groups expand by count (K teachers / N orm models, one segment each) */
+  /* Physical segment count the user must fill (RlGpuPlanner alignment check): colocate = 1 training segment, standalone = train + sampler; auxiliary groups expand by count (K teachers / N orm models, one segment each) */
   const expectedSegments = (rlPlacement.placement === 'colocate' ? 1 : 2)
     + groups.filter((g) => g.key !== 'model' && g.key !== 'sampler').reduce((a, g) => a + g.count, 0);
   /* Backfill the default allocation when segments and group structure mismatch on first entry or after an algorithm/placement switch: training group takes the remainder, 1 card per other segment (the usual source of per-group card counts is the segment string derived from spec on modal confirm) */
@@ -523,8 +519,9 @@ export function TrainNewPage() {
     listOrmRules().then((r) => { if (alive) setOrmRules(r); }).catch(() => {});
     return () => { alive = false; };
   }, []);
-  /* Process count (--nproc_per_node): online RL takes the training group's card count, everything else the whole pool; flag only when >1 */
+  /* Trainer card count (--parallel_spec dpN): online RL takes the training group's card count, everything else the whole pool; flag only when >1 and no layout already names the trainer (the parallel planner's, in params / plan flags / extra args), which the backend applies the same way */
   const nproc = isOnlineRl && rlInfo.valid ? rlInfo.actorCards : totalGpus;
+  const trainerLayoutNamed = Boolean(params.parallel_spec || planFlagMap.parallel_spec || plannerExtra.parallel_spec);
 
   /* Parameter keys active in the current mode (paramFieldsFor shares its source with the page render conditions): params KV persists across modes (values aren't cleared when the page hides fields), so command preview and submission both drop condition keys outside the active surface. Otherwise leftover flags reach the command line and get rejected or silently lose meaning (the AI's always-full writable set makes such leftovers likelier; this final filter is its opposite-side gate). */
   const activeFields = paramFieldsFor(taskType, rlType, tuner, { ...params, ...plannerExtra });
@@ -549,8 +546,8 @@ export function TrainNewPage() {
       ...(valDatasets.length ? [`--val_dataset ${valDatasets.map(shellWord).join(' ')}`] : []),
       `--tuner ${tuner}`,
       ...(plugins.length ? [`--external_plugins ${plugins.map(shellWord).join(' ')}`] : []),
-      ...(nproc > 1 ? [`--nproc_per_node ${nproc}`] : []),
-      /* Online RL dual-group placement: the CLI default is colocate, disaggregated must be declared explicitly */
+      ...(nproc > 1 && !trainerLayoutNamed ? [`--parallel_spec dp${nproc}`] : []),
+      /* Online RL dual-group placement: the CLI default is colocate, standalone must be declared explicitly */
       ...(isOnlineRl && rlInfo.valid ? [`--sampler_mode ${rlPlacement.placement}`] : []),
       /* Parallel-plan flags (written back live from the modal): backend choice and per-group spec / vllm engine shape */
       ...Object.entries(planFlagMap).map(([k, v]) => `--${k} ${shellWord(String(v))}`),
@@ -588,10 +585,16 @@ export function TrainNewPage() {
       toast.error(t('tn.errModel'));
       return t('tn.errModel');
     }
-    /* Remote + a local checkpoint path: the server cannot resolve machine-local paths (real-world failure: 404 on /api/v1/model/<local-path>/healthz). The picker already grays local candidates out; this gate covers values that bypass it (template prefill, AI-filled, custom input). */
+    /* Remote + a local checkpoint path: the server cannot resolve machine-local paths (real-world failure: 404 on /api/v1/model/<local-path>/healthz). The picker hides local candidates; this gate covers values that bypass it (template prefill, AI-filled, custom input). */
     if (isRemoteMode && model.trim().startsWith('/')) {
       toast.error(t('tn.errRemoteLocalModel'));
       return t('tn.errRemoteLocalModel');
+    }
+    /* The capability list is authoritative for remote training. An empty list means it is still
+       loading or unavailable; either way, do not submit a model the server has not advertised. */
+    if (isRemoteMode && !remoteModels.includes(model.trim())) {
+      toast.error(t('tn.errRemoteModel'));
+      return t('tn.errRemoteModel');
     }
     if (!datasets.length) {
       toast.error(t('tn.errDataset'));
@@ -713,7 +716,7 @@ export function TrainNewPage() {
     { key: 'dataset', label: t('tn.fDataset'), value: datasets.join(' '), apply: (v) => setDatasets(v.split(/[\s,]+/).filter(Boolean)) },
     { key: 'tuner', label: t('tn.tunerLabel'), value: tuner, options: isRemoteMode ? ['lora'] : ['lora', 'full', 'trainable_tokens'], apply: (v) => setTuner(v as Tuner) },
     { key: 'external_plugins', label: 'external_plugins (plugin files/dirs/hub ids, several separated by spaces)', value: plugins.join(' '), apply: (v) => setPlugins(v.split(/[\s,]+/).filter(Boolean)) },
-    /* GPUs and RL placement: the AI only writes two coarse knobs (card ids/count, colocate/disaggregated); parallel_spec/segment string aren't written by it. The existing self-heal chain resets a mismatched segment string to the default allocation when card count or placement changes; fine mesh dimensions stay in the GPU & sharding modal. Without these two, if the AI switches task_type=rl while the pool stays unchanged, validation reports 'N cards exceed M available' and the AI can't fix that (GpuPicker/rlPlacement aren't in its writable surface). */
+    /* GPUs and RL placement: the AI only writes two coarse knobs (card ids/count, colocate/standalone); parallel_spec/segment string aren't written by it. The existing self-heal chain resets a mismatched segment string to the default allocation when card count or placement changes; fine mesh dimensions stay in the GPU & sharding modal. Without these two, if the AI switches task_type=rl while the pool stays unchanged, validation reports 'N cards exceed M available' and the AI can't fix that (GpuPicker/rlPlacement aren't in its writable surface). */
     {
       key: 'gpus',
       label: `gpus (${gpuSel.mode === 'local' ? 'local card ids, comma separated, e.g. 0,2,3; avoid cards in use' : 'declared card count, e.g. 4'})`,
@@ -737,9 +740,9 @@ export function TrainNewPage() {
     },
     {
       key: 'sampler_mode',
-      label: 'sampler_mode (RL placement: colocate = sampler and training share the cards; disaggregated = separate shards, at least 2 cards)',
+      label: 'sampler_mode (RL placement: colocate = sampler and training share the cards; standalone = sampler on its own cards, at least 2 cards)',
       value: rlPlacement.placement,
-      options: ['colocate', 'disaggregated'] as const,
+      options: ['colocate', 'standalone'] as const,
       active: onlineRlActive,
       scopeNote: ONLINE_RL_SCOPE,
       apply: (v: string) => setRlPlacement((prev) => ({ ...prev, placement: v as RlPlacement['placement'] })),
@@ -1035,14 +1038,11 @@ export function TrainNewPage() {
       title: t('tn.modelLabel'),
       content: (
         <FieldStack>
-          <Field label={t('tn.modelLabel')} hint={t('tn.modelHint')}>
+          <Field label={t('tn.modelLabel')} hint={isRemoteMode ? t('tn.modelRemoteHint') : t('tn.modelHint')}>
             <ModelPicker value={ckptField.selectedPath ?? model} onChange={ckptField.onChange}
-              groups={sourceModelGroups(modelOptions).map((g) => (isRemoteMode && g.id === 'local'
-                ? /* Remote training runs on the server: local checkpoint paths cannot resolve there (a submitted task fails with a 404 on the model healthz), so the whole local tab grays out with a hover explanation */
-                  { ...g, disabled: true, disabledHint: t('tn.remoteLocalHint') }
-                : g))}
+              groups={sourceModelGroups(modelOptions).filter((g) => !isRemoteMode || g.id !== 'local')}
               display={ckptField.display}
-              onEditingChange={setModelEditing} allowCustom clearable />
+              onEditingChange={setModelEditing} allowCustom={!isRemoteMode} clearable />
           </Field>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label={t('tn.tunerLabel')} hint={isRemoteMode ? t('tn.tunerRemoteHint') : t('tn.tunerHint')}>

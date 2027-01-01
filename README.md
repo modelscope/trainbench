@@ -125,8 +125,7 @@ at build time, `scripts/fetch-skills.mjs` copies them from the
 [modelscope-skills](https://github.com/modelscope/modelscope-skills)
 repository and the [huggingface/skills](https://github.com/huggingface/skills)
 repository into `public/skills/`, so the three source repositories remain the
-single source of truth. Swift skills are fetched from the ms-swift `main` branch,
-with an automatic `dev-swift-v5` fallback while main is still pre-5.0.
+single source of truth. Swift skills are fetched from the ms-swift `main` branch.
 `SWIFT_SKILLS_REF`, `MODELSCOPE_SKILLS_REF` and `HF_SKILLS_REF` override the ref
 to fetch; which group is served at runtime follows the hub switch (ModelScope by
 default, HuggingFace when enabled).

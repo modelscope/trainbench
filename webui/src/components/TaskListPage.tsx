@@ -52,7 +52,7 @@ import { Column } from './Column';
 import { RenameDialog, type RenameTarget } from './RenameDialog';
 import type { ModuleKey, ModuleMeta } from '@/theme/modules';
 import { taskDetailPath, taskLogPath } from '@/theme/modules';
-import type { TaskItem, TaskStatus } from '@/mock/types';
+import { runnerText, type TaskItem, type TaskStatus } from '@/mock/types';
 
 /** Optional columns on the list page, enabled per module so each module need not copy the list page */
 export interface TaskListOptions {
@@ -66,6 +66,10 @@ export interface TaskListOptions {
   showMetrics?: boolean;
   /** 'Create' button text; omit to hide the create button (e.g. script tasks are agent-created and have no create page) */
   createText?: string;
+  /** Create button disabled (exhibition mode): the entry stays with a hover explanation instead of vanishing, same convention as deploy/export/plugins */
+  createDisabled?: boolean;
+  /** Tooltip text shown on the disabled create button (paired with createDisabled) */
+  createDisabledHint?: string;
   /** Empty-list text override (the script list's 'select and save from research detail' guidance); defaults to the generic empty state */
   emptyText?: string;
   /** Semantic label for 'model / source', differs per module */
@@ -240,13 +244,29 @@ export function TaskListPage({
                 {tr('task.compareSelected', { n: compareIds.length })}
               </Button>
             )}
-            {options.createText && (
-              /* Modules whose root IS the create form go straight there; only modules with a separate create route (scripts) keep /new */
-              <Button onClick={() => navigate(module.hasNew ? module.path : `${module.path}/new`)}>
-                <Plus />
-                {options.createText}
-              </Button>
-            )}
+            {options.createText &&
+              (options.createDisabled ? (
+                /* Disabled create (exhibition mode): the entry stays with a hover explanation; TooltipTrigger wraps a
+                   span because disabled buttons do not emit hover events, and pointer-events-none hands the hit test
+                   to that span so the hint also pops over the button itself */
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="inline-flex cursor-not-allowed">
+                      <Button className="pointer-events-none" disabled>
+                        <Plus />
+                        {options.createText}
+                      </Button>
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>{options.createDisabledHint}</TooltipContent>
+                </Tooltip>
+              ) : (
+                /* Modules whose root IS the create form go straight there; only modules with a separate create route (scripts) keep /new */
+                <Button onClick={() => navigate(module.hasNew ? module.path : `${module.path}/new`)}>
+                  <Plus />
+                  {options.createText}
+                </Button>
+              ))}
           </>
         }
       />
@@ -347,7 +367,7 @@ export function TaskListPage({
                   <div className="text-muted-foreground mt-1 flex flex-wrap items-center gap-[7px] text-[13.5px] leading-5">
                     <span>{t.model}</span>
                     <Dot />
-                    <span>{t.runner}</span>
+                    <span>{runnerText(t.runner, tr)}</span>
                     {t.serverUrl && (
                       <>
                         <Dot />

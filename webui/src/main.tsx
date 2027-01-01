@@ -10,9 +10,13 @@ import { SettingsProvider } from '@/settings/SettingsContext';
 import { LocaleProvider } from '@/i18n';
 import { TokenIntroDialog } from '@/components/TokenIntroDialog';
 import { TourDialog } from '@/components/TourDialog';
+import { installGatewayFetchCompat } from '@/api/base';
 import './index.css';
 
 /* Server-side mirror of chat history: fetched once at boot (fills gaps) + write-through afterwards (debounced push) */
+
+/* Some hosted gateways reject DELETE/PATCH before requests reach the backend; rewrite them to POST + override. */
+installGatewayFetchCompat();
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

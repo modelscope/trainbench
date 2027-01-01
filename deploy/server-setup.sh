@@ -25,22 +25,14 @@ uv python install 3.12
 export VIRTUAL_ENV=/opt/swift-venv
 export PATH="/opt/swift-venv/bin:$PATH"
 
-# Sources: default to main; fall back to dev-swift-v5 while main is pre-5.0
-# (twinkle nested in ms-swift, same layout as the dev machine).
+# Sources: main carries swift v5 and twinkle v1 (twinkle nested in ms-swift, same layout as
+# the dev machine).
 mkdir -p /opt/src
 if [ ! -d /opt/src/ms-swift ]; then
   git clone --depth 1 https://github.com/modelscope/ms-swift.git /opt/src/ms-swift
-  if ! grep -q "^__version__ = '5" /opt/src/ms-swift/swift/version.py; then
-    git -C /opt/src/ms-swift fetch --depth 1 origin dev-swift-v5
-    git -C /opt/src/ms-swift checkout FETCH_HEAD
-  fi
 fi
 if [ ! -d /opt/src/ms-swift/twinkle ]; then
   git clone --depth 1 https://github.com/modelscope/twinkle.git /opt/src/ms-swift/twinkle
-  if [ ! -f /opt/src/ms-swift/twinkle/VERSION ] || ! grep -q '^1' /opt/src/ms-swift/twinkle/VERSION; then
-    git -C /opt/src/ms-swift/twinkle fetch --depth 1 origin dev-swift-v5
-    git -C /opt/src/ms-swift/twinkle checkout FETCH_HEAD
-  fi
 fi
 
 # CPU torch first so the editable installs do not pull the CUDA build

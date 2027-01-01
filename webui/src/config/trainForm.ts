@@ -32,13 +32,14 @@ export const RL_TYPE_OPTIONS: { group: MessageKey; items: { value: string; label
       { value: 'grpo', label: 'grpo' },
       { value: 'ppo', label: 'ppo' },
       { value: 'rft', label: 'rft', labelKey: 'rlg.rft' },
+      { value: 'real', label: 'real' },
     ],
   },
   { group: 'rlg.distill', items: [{ value: 'gkd', label: 'gkd' }] },
 ];
 
 /* Online RL families: rollout runs in a separate sampler group (actor/sampler dual-group GPU assignment); offline families (dpo/kto/orpo/cpo/simpo/rm) have no sampler and need a single group. Keep in sync with the online set in swift/dev/cli/rl.py. */
-export const ONLINE_RL_TYPES = ['grpo', 'ppo', 'rft', 'gkd'];
+export const ONLINE_RL_TYPES = ['grpo', 'ppo', 'rft', 'gkd', 'real'];
 
 /* Preference families read the row's rejected side (or KTO's unpaired label), so a plain SFT dataset cannot train them. */
 const PREFERENCE_RL_TYPES = ['dpo', 'kto', 'orpo', 'cpo', 'simpo', 'rm'];

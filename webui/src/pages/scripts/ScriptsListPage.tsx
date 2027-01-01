@@ -40,7 +40,7 @@ export function ScriptsListPage() {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   /* Page AI assistant: task management tools (list/stop/delete/rename), opened from the Bot button in the page header */
   const [assistantOpen, setAssistantOpen] = useState(false);
-  const { settings } = useSettings();
+  const { settings, mode } = useSettings();
   /* Raw task table: rerun needs script/args from here (TaskListPage callbacks only pass the id) */
   const [raw, setRaw] = useState<ScriptTaskInfo[]>([]);
   const trCtx = useTrCtx();
@@ -77,7 +77,10 @@ export function ScriptsListPage() {
         onAssistant={() => setAssistantOpen(true)}
         options={{
           sourceLabel: t('sc.script'),
+          /* Create disabled in expo mode: the run machine is shared and POST /api/scripts is 403'd server-side; the entry stays with a hover explanation (same convention as deploy/export/plugins) */
           createText: t('sc.newScript'),
+          createDisabled: mode === 'expo',
+          createDisabledHint: t('sc.expoDisabled'),
           emptyText: t('sc.emptySaved'),
           rerunLabel: t('sc.run'),
           onRefresh: refresh,

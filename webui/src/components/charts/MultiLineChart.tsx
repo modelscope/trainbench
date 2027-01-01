@@ -2,6 +2,7 @@
 
 import { useId } from 'react';
 import { neutral } from '@/theme/theme';
+import { formatYTicks, trainingStepTicks } from './chartTicks';
 
 /** Multi-series line chart (compare page): same minimal SVG route as LineChart, except the y domain is the union of all series (ablation losses share a scale so convergence speed is comparable), one color per line, task names in the legend. Each series is sampled independently: experiments with unaligned steps (different max_steps / logging_steps) each draw their own curve with no interpolation - interpolation would fabricate data. */
 export interface ChartSeries {
@@ -45,7 +46,8 @@ export function MultiLineChart({
   const sy = (y: number) => H - pad.bottom - ((y - yLo) / (yHi - yLo || 1)) * (H - pad.top - pad.bottom);
 
   const yTicks = Array.from({ length: 5 }, (_, i) => yLo + ((yHi - yLo) / 4) * i);
-  const xTicks = Array.from({ length: 5 }, (_, i) => xMin + ((xMax - xMin) / 4) * i);
+  const yLabels = formatYTicks(yTicks);
+  const xTicks = trainingStepTicks(xMin, xMax);
 
   const legendId = `multi-chart-${useId().replace(/:/g, '')}`;
 
@@ -63,7 +65,7 @@ export function MultiLineChart({
               strokeWidth={1}
             />
             <text x={pad.left - 8} y={sy(t) + 4} textAnchor="end" fontSize={11} fill={neutral.textTertiary}>
-              {t.toFixed(2)}
+              {yLabels[i]}
             </text>
           </g>
         ))}

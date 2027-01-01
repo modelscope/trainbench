@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Pencil, Plus, PowerOff, Trash2, Upload, Workflow as WorkflowIcon } from 'lucide-react';
+import { FileInput, Pencil, Plus, PowerOff, Trash2, Workflow as WorkflowIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { PageHeader } from '@/components/PageHeader';
 import { Column } from '@/components/Column';
@@ -84,9 +84,8 @@ export function WorkflowListPage() {
             return { version: copy.version ?? 6, nodes: copy.nodes, edges: copy.edges, ...(copy.frames ? { frames: copy.frames } : {}) };
           })()
         : { version: 6, nodes: [], edges: [] };
-      const id = await createFlow(graph, preset
-        ? { name: t(preset.label), preset: presetKey }
-        : {});
+      /* No explicit name on scaffold creation: the server records nameBy='auto' and the list renders the scaffold name live-translated — a stored snapshot would pin one locale */
+      const id = await createFlow(graph, preset ? { preset: presetKey } : {});
       navigate(`/workflow/${id}/edit`);
     } catch (error) {
       toast.error(String(error));
@@ -189,6 +188,12 @@ export function WorkflowListPage() {
     return preset ? t(preset.label) : '';
   };
 
+  /** Card title: auto-named records (preset/blank creation) render the live-translated source instead of the stored snapshot; explicit names (rename / script / YAML import) are exempt. Legacy rows without the marker are exempt like 'user'. */
+  const displayNameOf = (flow: FlowSummary): string =>
+    flow.nameBy === 'auto'
+      ? (presetLabelOf(flow.preset) || t('wf.untitledFlow'))
+      : flow.name;
+
   return (
     <div className="pb-10">
       <PageHeader
@@ -200,7 +205,7 @@ export function WorkflowListPage() {
               <Plus /> {t('wf.newFlow')}
             </Button>
             <Button variant="outline" onClick={() => fileRef.current?.click()}>
-              <Upload /> {t('wf.importYaml')}
+              <FileInput /> {t('wf.importYaml')}
             </Button>
             <input
               ref={fileRef}
@@ -232,7 +237,7 @@ export function WorkflowListPage() {
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="text-foreground flex items-center gap-1.5 truncate text-sm font-medium">
-                      <span className="truncate">{flow.name}</span>
+                      <span className="truncate">{displayNameOf(flow)}</span>
                       {flow.session && (
                         <Hint title={t(inFlight(flow.session.state) ? 'wf.flowRunning' : 'wf.flowOccupied')}>
                           <span
@@ -259,7 +264,7 @@ export function WorkflowListPage() {
                     <AlertDialogContent>
                       <AlertDialogHeader>
                         <AlertDialogTitle>{t('wf.deleteFlowTitle')}</AlertDialogTitle>
-                        <AlertDialogDescription>{t('wf.deleteFlowDesc', { name: flow.name })}</AlertDialogDescription>
+                        <AlertDialogDescription>{t('wf.deleteFlowDesc', { name: displayNameOf(flow) })}</AlertDialogDescription>
                       </AlertDialogHeader>
                       <AlertDialogFooter>
                         <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>

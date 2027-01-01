@@ -6,7 +6,7 @@ import { MODULES } from '@/theme/modules';
 import { PageAssistant } from '@/components/PageAssistant';
 import { useSettings } from '@/settings/SettingsContext';
 import { mapTaskStatus, type TaskItem } from '@/mock/types';
-import { evalUnderTestLabel, listEvals, renameEval, stopEval, splitEvalName, type EvalTaskInfo } from '@/api/eval';
+import { deleteEvalRecord, evalUnderTestLabel, listEvals, renameEval, stopEval, splitEvalName, type EvalTaskInfo } from '@/api/eval';
 import { useTrCtx, useTrMap } from '@/hooks/useTrCtx';
 import { useT, type MessageKey } from '@/i18n';
 
@@ -84,6 +84,12 @@ export function EvalListPage() {
             await new Promise((r) => setTimeout(r, 1500));
             await refresh();
           },
+          onDelete: async (id) => {
+            await deleteEvalRecord(id);
+            await refresh();
+          },
+          /* Eval-specific confirm copy: the record goes away but result files already produced stay on disk */
+          deleteDesc: t('ev.deleteHint'),
         }}
       />
       <PageAssistant

@@ -484,7 +484,7 @@ export const WORKBENCH_GUIDE = [
   '- For details the skills docs lack, or when the docs seem to disagree with the installed version, verify with read_swift_source against the swift source in the current python environment (path relative to the package root, e.g. dev/config/train_config.py) - docs first, source is the arbiter, not the first choice.',
   '- Find dataset/model candidates with list_catalog (the full swift registry: datasets carry tags and popularity, models carry model_type; cached marks a local copy): search before asking; for ModelScope platform and Hub operations read ms-hub/SKILL.md with read_skill first.',
   '- The model must be chosen by the user (hub id or local path): when missing, show the list_catalog candidates and let the user pick; do not guess.',
-  '- Plan compute with env_info (local GPU list and swift environment): for local training the card count decides nproc_per_node (create_train gpus takes the card id list); for a ray cluster only pass ray_address, never local card ids.',
+  '- Plan compute with env_info (local GPU list and swift environment): for local training the card count becomes the trainer layout --parallel_spec dpN (create_train gpus takes the card id list); for a ray cluster only pass ray_address, never local card ids.',
   '- When env_info shows no visible GPU, do not create a local training job (it cannot run): stop and ask the user whether to switch to the ModelScope training service (remote mode; the ModelScope token must be configured in Settings); only after the user agrees use create_train with remote=true. Never pick remote on the user\'s behalf.',
   '- Get environment facts in one go: GPU/card count, swift and evalscope availability, python interpreter are all in the env_info result - do not write probe scripts or chained shell commands for them (each needs approval and burns rounds). Fill model/dataset hub ids (or local paths) directly: downloads are deduplicated by the ModelScope cache and skipped when present, no need to check the local cache. For swift behavior questions (template rendering, data fields) arbitrate with read_swift_source. Spend your effort on dataset choice, model choice, training configuration, experiment design, algorithms and metric design.',
   '- When the user\'s raw data is needed, first ask about the format and where it lives: for paths outside the workspace, ask the user to register them under "Preferences -> External data directories" (read-only), then probe with dataset_profile/read_file/list_dir using root="external"; for large files use shell head/wc/jq (not limited to the workspace).',
@@ -699,7 +699,7 @@ export function envInfoTool(): AgentTool {
                   'passthrough example: --eval_dataset_args \'{"live_code_bench":{"subset_list":["release_v6"]}}\'',
               ].join('\n')
             : 'evalscope benchmark registry unreachable (verify the names with a read-only command when --eval_dataset is needed)',
-          'For local training nproc_per_node should equal the selected card count.',
+          'For local training TrainBench passes the selected card count as the trainer layout --parallel_spec dpN; a different trainer layout is written through the parallel planner, not through a card count.',
           'These are all the authoritative facts about this machine - do not write probe scripts for them (GPU and dependency versions are all here); spend your effort on data, model and experiment design.',
         ].join('\n');
       } catch (e) {

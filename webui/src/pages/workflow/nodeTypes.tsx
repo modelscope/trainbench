@@ -225,7 +225,8 @@ export function findPort(
 /** Effective params of a node: registry defaults as the base, node overrides consumed in label order. node.params is an override subset—presets list only the items they change (e.g. advantage lists estimator/num_generations only). Returning the subset alone would hide the remaining registry params (e.g. kwargs) from the panel and from set_node_param, so defaults form the base with overrides on top; overrides missing from the registry are appended. Duplicate labels (traj_filter's two drop_if) are consumed in order without misalignment. Panel/canvas/YAML/submit/apply-proposal all go through here */
 export function paramsOf(node: GraphNode): NodeParam[] {
   const defaults = NODE_TYPES[node.type].params;
-  if (!node.params) return defaults;
+  /* Last-resort shape wall: params arriving in the runtime declaration form (a dict — the serializeGraph shape that must never reach the flows store) would throw on the spread below and take the whole edit page down via the router error boundary. Fall back to the registry defaults instead; the editor load path converts declaration-form graphs before they reach here. */
+  if (!node.params || !Array.isArray(node.params)) return defaults;
   const pending = [...node.params];
   const merged = defaults.map((d) => {
     const i = pending.findIndex((o) => o.label === d.label);

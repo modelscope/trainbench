@@ -33,7 +33,7 @@ import { CopyText } from './CopyText';
 import { CodeBlock } from './CodeBlock';
 import { RenameDialog, type RenameTarget } from './RenameDialog';
 import { moduleHistoryPath, type ModuleMeta } from '@/theme/modules';
-import type { TaskItem } from '@/mock/types';
+import { runnerText, type TaskItem } from '@/mock/types';
 
 export interface DetailTab {
   key: string;
@@ -333,7 +333,7 @@ export function TaskDetailShell({
             label={module.key === 'scripts' ? t('sc.pathLabel') : t('task.metaModel')}
             value={task.model}
           />
-          <MetaCell label={t('task.metaRunMode')} value={task.runner} />
+          <MetaCell label={t('task.metaRunMode')} value={runnerText(task.runner, t)} />
           <MetaCell
             label={t('task.metaServer')}
             value={task.serverUrl ?? <span className="text-muted-foreground">{t('task.metaLocal')}</span>}

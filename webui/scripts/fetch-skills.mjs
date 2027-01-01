@@ -58,12 +58,7 @@ function fetchSwiftSkills() {
   }
   const ref = process.env.SWIFT_SKILLS_REF;
   console.log(`[fetch-skills] swift skills: cloning ${SWIFT_REPO_URL}${ref ? `@${ref}` : ''}`);
-  let checkout = shallowClone(SWIFT_REPO_URL, 'swift', ref);
-  // Default is main; while main is pre-5.0 it has no skills/, so fall back to dev-swift-v5.
-  if (!ref && !existsSync(join(checkout, 'skills'))) {
-    console.log('[fetch-skills] swift main has no skills/ yet; falling back to dev-swift-v5');
-    checkout = shallowClone(SWIFT_REPO_URL, 'swift', 'dev-swift-v5');
-  }
+  const checkout = shallowClone(SWIFT_REPO_URL, 'swift', ref);
   if (!existsSync(join(checkout, 'skills'))) {
     console.error('[fetch-skills] cloned swift repo has no skills/ directory');
     process.exit(1);

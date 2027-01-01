@@ -14,7 +14,7 @@ import { createInterface } from 'node:readline';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { connect, createServer, isIP } from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
-import { createTurnEngine, type TurnEngineHandle } from './server/turnEngine';
+import { createTurnEngine, EXPO_RESEARCH_MAX_ROUNDS, type TurnEngineHandle } from './server/turnEngine';
 import { currentVisitorKey } from './server/visitorContext';
 import { composeWakeupMessage, composeScriptWakeupMessage } from './src/agent/wakeup';
 import type { ChatMessage } from './src/api/models';
@@ -139,7 +139,7 @@ function loadTrainbenchSettings(): TrainbenchSettingsFile {
     previously task-log lines were Chinese-only by design). Lines already written to a log stay in the language
     of their moment: they are records, not live UI. */
 function errMsg(zh: string, en: string): string {
-  return (loadTrainbenchSettings() as { locale?: string }).locale === 'en' ? en : zh;
+  return (loadTrainbenchSettings() as { locale?: string }).locale === 'zh' ? zh : en;
 }
 
 function saveTrainbenchSettings(next: Record<string, unknown>): void {
@@ -151,6 +151,11 @@ function saveTrainbenchSettings(next: Record<string, unknown>): void {
 /* Launch mode: TRAINBENCH_MODE=expo enables expo mode (multiple users sharing one host: the ModelScope access token stays in browser session memory, the training lock is remote, machine-side config is read-only). Default normal: single user, token stored in the local settings file. Only the env at startup is honored. */
 function launchMode(): 'normal' | 'expo' {
   return process.env.TRAINBENCH_MODE === 'expo' ? 'expo' : 'normal';
+}
+
+/* Deployment default for the UI language: TRAINBENCH_LANGUAGE=zh makes fresh sessions open in Chinese. It is a default, not a lock — an explicit choice made in settings (persisted machine-side or in the expo session) always wins; anything unset/unparseable falls back to en. */
+function launchLocale(): 'zh' | 'en' {
+  return (process.env.TRAINBENCH_LANGUAGE ?? '').trim().toLowerCase() === 'zh' ? 'zh' : 'en';
 }
 
 /* Hub source for model/dataset downloads and the skill catalog. Priority: TRAINBENCH_HUB (explicit TrainBench override) > USE_HF (swift's execution-layer variable, passed through by spawnEnv, so TrainBench must read it too; strtobool semantics, both true and false values count as locked) > settings toggle > modelscope. spawn env, skill groups and catalog ids all read hubMode() live, so toggling takes effect without restart. */
@@ -394,6 +399,8 @@ interface StoredFlow {
   name: string;
   /** Key of the scaffold this was created from; '' for blank creation */
   preset: string;
+  /** Name origin: 'auto' = creation naming (preset/blank, untitled fallback — display falls back to the live-translated scaffold name), 'user' = explicit rename write (exempt). Legacy rows without the marker are exempt like 'user'. */
+  nameBy?: 'auto' | 'user';
   /** Canvas state (frontend nodes/edges/frames shape), purely declarative data */
   graph: unknown;
   createdAt: string;
@@ -421,6 +428,16 @@ function saveFlows(flows: StoredFlow[]): void {
   const home = swiftHome();
   if (!existsSync(home)) mkdirSync(home, { recursive: true });
   writeFileSync(flowsFile(), JSON.stringify(flows, null, 2));
+}
+
+/** Flows persist the canvas authoring form: each node's params must be the NodeParam[] override list (or omitted). The runtime declaration form (params as a dict — the serializeGraph shape submitted to sessions) cannot be rendered by the editor: paramsOf spreads it as an array and the edit page dies on the router error boundary. Rejected at the write boundary so declaration-form graphs never re-enter the store. */
+function flowGraphHasCanvasParams(graph: unknown): boolean {
+  const nodes = (graph as { nodes?: unknown } | undefined)?.nodes;
+  if (!Array.isArray(nodes)) return false;
+  return nodes.every((n) => {
+    const params = (n as { params?: unknown } | undefined)?.params;
+    return params == null || Array.isArray(params);
+  });
 }
 
 /** confineTo for external roots: allowed only when the path falls inside a registered root (relative to it or absolute) and its physical location is inside that root too */
@@ -459,7 +476,7 @@ function workspacePlugins(): StoredPlugin[] {
       id: registered.has(base) ? `${base} (workspace)` : base,
       source: join(dir, n),
       tags: ['workspace'],
-      note: 'agent 写进工作空间 plugins/ 的插件文件',
+      note: errMsg('agent 写进工作空间 plugins/ 的插件文件', 'Plugin file written by the agent under workspace/plugins/'),
     };
   });
 }
@@ -542,7 +559,7 @@ const MODEL_STRUCTURE_PROBE = "import sys, json, os, glob, struct, re\nmodel = s
 /** Cache of model-structure probe results: model structure does not change across restarts, so the probe is not started on every dialog open */
 const modelStructureCache = new Map<string, Record<string, unknown>>();
 /* Reward rule-name registry probe: decides whether orm/prm entries are rule names (no group) or model ids (own group) */
-const ORM_RULES_PROBE = "import json\nout = {}\ntry:\n    from swift.dev.reward.orm import orms\n    out['orm'] = sorted(orms)\nexcept Exception:\n    out['orm'] = []\ntry:\n    import swift.dev.reward as _rw\n    out['prm'] = sorted(getattr(getattr(_rw, 'prm', None) or object(), 'prm_scorers', {}))\nexcept Exception:\n    out['prm'] = []\nprint(json.dumps(out))\n";
+const ORM_RULES_PROBE = "import json\nout = {}\ntry:\n    from swift.dev.reward import reward_rules\n    out['orm'] = sorted(reward_rules)\nexcept Exception:\n    out['orm'] = []\ntry:\n    import swift.dev.reward as _rw\n    out['prm'] = sorted(getattr(getattr(_rw, 'prm', None) or object(), 'prm_scorers', {}))\nexcept Exception:\n    out['prm'] = []\nprint(json.dumps(out))\n";
 let ormRulesCache: Record<string, unknown> | null = null;
 
 function listCatalog(): Promise<{ models: CatalogEntry[]; datasets: CatalogEntry[] }> {
@@ -1621,7 +1638,7 @@ interface TrainTask {
   name?: string;
   /* Adopted tasks have no subprocess handle, only the recorded pid */
   pid?: number;
-  /* v5 has only three training commands: sft / pt / rl. dpo, grpo, gkd, opsd and others are all algorithm variants of `swift rl --rl_type <t>` (the 12-value Literal of RLConfig.rl_type), not standalone commands; the module name is derived as swift.dev.cli.<taskType>. 'code' is a fourth form: user-written Python against the swift.dev native API, saved to workspace/train-code/<id>.py and run by the interpreter (POST mode='code'). */
+  /* v5 has only three training commands: sft / pt / rl. dpo, grpo, gkd, real and others are all algorithm variants of `swift rl --rl_type <t>` (the 11-value Literal of RLConfig.rl_type), not standalone commands; the module name is derived as swift.dev.cli.<taskType>. 'code' is a fourth form: user-written Python against the swift.dev native API, saved to workspace/train-code/<id>.py and run by the interpreter (POST mode='code'). */
   taskType: 'sft' | 'pt' | 'rl' | 'code';
   model: string;
   datasets: string[];
@@ -1631,7 +1648,7 @@ interface TrainTask {
   plugins: string[];
   /** Local GPU selection (CUDA_VISIBLE_DEVICES) */
   gpus?: number[];
-  /** Cluster GPU count (--nproc_per_node) */
+  /** Cluster GPU count (--parallel_spec) */
   gpuCount?: number;
   /* Ray cluster address (effective when params.mode='ray'): injected through the RAY_ADDRESS env var at spawn (the training CLI has no --ray_address flag). Not stored in params/args: params keys are CLI flag names that end up on the command line, and args is the command line assembled at creation; the address goes through the env channel. */
   rayAddress?: string;
@@ -1888,7 +1905,7 @@ function datasetEntry(name: string): { name: string; bytes?: number; mtimeMs?: n
 function writeTrainLineage(task: TrainTask): void {
   const remote = task.params.mode === 'remote';
   /* Records the endpoint actually used (task-level param or global preference); resume and monitoring locate the server by it */
-  const remoteEndpoint = remote ? effectiveRemoteEndpoint(task) : null;
+  const remoteEndpoint = remote ? taskRemoteEndpoint(task) : null;
   const checkpoints = listTrainCheckpoints(task.outputDir).map((c) => ({
     name: c.name,
     path: join(task.outputDir, c.name),
@@ -1958,8 +1975,10 @@ function serverBaseEnv(): string {
 function remoteEndpointPref(): { baseUrl: string; apiKey: string } {
   const saved = loadTrainbenchSettings();
   /* The MS PAT doubles as the twinkle-server credential: an explicit server key wins,
-     otherwise the MS token (settings file or MS_TOKEN env) permeates into remote training. */
-  const apiKey = String(saved.serverApiKey ?? '').trim() || String(saved.msToken ?? '').trim();
+     otherwise the MS token (settings file or MS_TOKEN env) permeates into remote training.
+     The display mask is never a credential. */
+  const serverKey = String(saved.serverApiKey ?? '').trim();
+  const apiKey = (serverKey && serverKey !== MASK ? serverKey : '') || String(saved.msToken ?? '').trim();
   return { baseUrl: String(saved.serverBaseUrl ?? '').trim() || serverBaseEnv(), apiKey };
 }
 
@@ -1992,17 +2011,64 @@ function effectiveRemoteEndpoint(
   /* Visitors never choose the endpoint: expo keeps the machine's configured gateway, so a task-level
    * base URL cannot aim the machine credential (or a visitor token) at an arbitrary host. */
   const ownBase = launchMode() === 'expo' ? '' : String(task.params.server_base_url ?? '').trim();
-  const baseUrl = (ownBase || pref.baseUrl || twinkleDefaultBase()).replace(/\/+$/, '');
+  const configuredBase = pref.baseUrl || twinkleDefaultBase();
+  const baseUrl = (ownBase || configuredBase).replace(/\/+$/, '');
   /* '***' is the persisted/display mask, never a credential: treat it as absent so a masked
-     value copied back into a new task falls through to the preference injection chain. */
+     value copied back into a new task falls through to the preference injection chain. A
+     preference key is bound to the configured endpoint; never forward it to a different host. */
   const rawKey = String(task.params.server_api_key ?? '').trim();
-  const apiKey = (rawKey === '***' ? '' : rawKey) || pref.apiKey;
+  const taskKey = rawKey === MASK ? '' : rawKey;
+  const configuredEndpoint = twinkleApiBase(baseUrl) === twinkleApiBase(configuredBase);
+  const apiKey = taskKey || (configuredEndpoint ? pref.apiKey : '');
   return baseUrl ? { baseUrl, apiKey } : null;
+}
+
+function remoteTrainingEndpoint(task: { params: Record<string, string | number | boolean> }) {
+  const endpoint = effectiveRemoteEndpoint(task);
+  if (!endpoint) return null;
+  const saved = loadTrainbenchSettings();
+  const machineKey = machineServerKeyFor(endpoint.baseUrl);
+  const msToken = String(saved.msToken ?? '').trim();
+  /* Expo tasks carry the visitor token, and normal-mode forms auto-inject the MS token.
+     Neither authenticates to a machine-configured private gateway. Only for that exact
+     endpoint, substitute the dedicated server key; an explicit task key still wins in
+     normal mode. Visitor-scoped listings never call this resolver. */
+  if (machineKey && (launchMode() === 'expo' || !endpoint.apiKey || endpoint.apiKey === msToken)) {
+    return { ...endpoint, apiKey: machineKey };
+  }
+  return endpoint;
+}
+
+/** Value following `flag` in a spawn argv ('' when absent). */
+function argValue(args: string[], flag: string): string {
+  const i = args.indexOf(flag);
+  return i >= 0 && i + 1 < args.length ? args[i + 1] : '';
+}
+
+/** Endpoint and credential the task was actually launched with (spawn argv snapshot). Stop/checkpoint
+ * calls authorize by the token that created the run, so a settings change between start and release
+ * must not swap them (else the server answers unknown handle / 401 / 403). twinkle_client falls back
+ * to TWINKLE_SERVER_TOKEN / 'EMPTY_TOKEN' when no --server_api_key flag was passed, so the snapshot
+ * mirrors that fallback; tasks restored from masked history re-resolve the credential live. */
+function taskRemoteEndpoint(task: {
+  params: Record<string, string | number | boolean>;
+  args?: string[];
+}): { baseUrl: string; apiKey: string } | null {
+  const args = task.args ?? [];
+  const baseUrl = argValue(args, '--server_base_url').replace(/\/+$/, '');
+  if (!baseUrl) return remoteTrainingEndpoint(task);
+  const rawKey = argValue(args, '--server_api_key');
+  if (rawKey && rawKey !== MASK) return { baseUrl, apiKey: rawKey };
+  if (rawKey === MASK) {
+    const resolved = remoteTrainingEndpoint(task);
+    if (resolved?.apiKey) return { baseUrl, apiKey: resolved.apiKey };
+  }
+  return { baseUrl, apiKey: String(process.env.TWINKLE_SERVER_TOKEN ?? '').trim() || 'EMPTY_TOKEN' };
 }
 
 /** Spawn argv for the remote endpoint: the endpoint is always resolvable (hub default as fallback); apiKey is not injected when empty (server auth disabled) */
 function remoteEndpointArgs(task: { params: Record<string, string | number | boolean> }): string[] {
-  const endpoint = effectiveRemoteEndpoint(task);
+  const endpoint = remoteTrainingEndpoint(task);
   if (!endpoint) return [];
   return ['--server_base_url', endpoint.baseUrl, ...(endpoint.apiKey ? ['--server_api_key', endpoint.apiKey] : [])];
 }
@@ -2037,6 +2103,14 @@ async function assertRemoteEndpointReachable(baseUrl: string): Promise<void> {
 function twinkleApiBase(baseUrl: string): string {
   const base = baseUrl.replace(/\/+$/, '');
   return base.endsWith('/api/v1') ? base : `${base}/api/v1`;
+}
+
+/** The dedicated machine credential for this exact configured gateway, never for a caller-chosen host. */
+function machineServerKeyFor(baseUrl: string): string {
+  const saved = loadTrainbenchSettings();
+  const key = String(saved.serverApiKey ?? '').trim();
+  const machineBase = String(saved.serverBaseUrl ?? '').trim() || serverBaseEnv() || twinkleDefaultBase();
+  return key && key !== MASK && twinkleApiBase(baseUrl) === twinkleApiBase(machineBase) ? key : '';
 }
 
 /* Read-only twinkle-server listings, cached 1h per (listing, endpoint, token hash); failures never cached, concurrent same-key requests share one in-flight call.
@@ -2120,7 +2194,15 @@ async function twinkleServerFetch(
   const res = await fetch(`${twinkleApiBase(endpoint.baseUrl)}${path}`, {
     ...init,
     headers: {
-      ...(endpoint.apiKey ? { Authorization: `Bearer ${endpoint.apiKey}` } : {}),
+      /* Complete twinkle protocol headers: the server middleware requires x-request-id and reads the
+         token from Twinkle-Authorization first (same pair twinkle_client sends). */
+      'x-request-id': randomUUID(),
+      ...(endpoint.apiKey
+        ? {
+            Authorization: `Bearer ${endpoint.apiKey}`,
+            'Twinkle-Authorization': `Bearer ${endpoint.apiKey}`,
+          }
+        : {}),
       ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(init.headers as Record<string, string> | undefined),
     },
@@ -2151,22 +2233,36 @@ async function serverTrainingCheckpoints(
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
+/** Model path segment as the twinkle client addresses it: any hub scheme (ms://, hf://) is stripped
+ * and '/' stays a literal path separator (encoding it to %2F is rejected by gateways with 403/404). */
+function remoteModelPath(model: string): string {
+  const bare = model.includes('://') ? model.slice(model.indexOf('://') + 3) : model;
+  return bare.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+}
+
 /** Explicit stop of a server-side training (token auth + training id; does not need the driver's session) */
 async function serverStopTraining(
   endpoint: { baseUrl: string; apiKey: string },
   model: string,
   runId: string,
 ): Promise<void> {
-  await twinkleServerFetch(
-    endpoint, `/model/${encodeURIComponent(model)}/twinkle/stop_training`, {
+  const res = await twinkleServerFetch(
+    endpoint, `/model/${remoteModelPath(model)}/twinkle/stop_training`, {
       method: 'POST',
       body: JSON.stringify({ training_id: runId, adapter_name: 'default' }),
     });
+  /* stop_training answers a task envelope: a failed/cancelled release must not be reported as success */
+  if (res.status === 'failed' || res.status === 'cancelled') {
+    const error = (res.error ?? {}) as { error?: string; message?: string };
+    throw new Error(`stop_training ${String(res.status)}: ${error.error ?? error.message ?? 'release failed'}`);
+  }
 }
 
 /** Assembles task fields into full spawn args; trainArgs is the only source of args (called once at creation) */
 function buildTrainArgs(task: Omit<TrainTask, 'args' | 'status' | 'startedAt' | 'log' | 'metrics'>): string[] {
   const nproc = task.gpus?.length ?? task.gpuCount ?? 0;
+  /* The card count is the trainer's pure data-parallel layout (--parallel_spec dpN). A layout already named in params or extraArgs (the parallel planner writes it there) sizes the trainer itself and wins: passing both is a conflicting --parallel_spec. */
+  const layoutNamed = Boolean(task.params.parallel_spec) || /(^|\s)--parallel_spec(\s|=)/.test(task.extraArgs ?? '');
   return [
     '-m', `swift.dev.cli.${task.taskType}`,
     '--model', task.model,
@@ -2174,7 +2270,7 @@ function buildTrainArgs(task: Omit<TrainTask, 'args' | 'status' | 'startedAt' | 
     ...(task.valDatasets?.length ? ['--val_dataset', ...task.valDatasets] : []),
     '--tuner', task.tuner,
     ...(task.plugins.length ? ['--external_plugins', ...task.plugins] : []),
-    ...(nproc > 1 ? ['--nproc_per_node', String(nproc)] : []),
+    ...(nproc > 1 && !layoutNamed ? ['--parallel_spec', `dp${nproc}`] : []),
     /* params keys are CLI flag names; empty strings and explicit false produce no flag (the default is used). A value containing spaces means multiple values of a List[str] flag (e.g. --teacher_model A B; the frontend joins several teachers with spaces into one string) and is split into separate argv tokens for HfArgumentParser's nargs; scalar flag values must not contain spaces. The remote endpoint goes through its dedicated injection slot (task-level params first, global preference as fallback; see remoteEndpointArgs). Run-location fields are only meaningful for their own mode (ray_exp_name serves ray): leftover values of another mode would produce tolerated but misleading flags. Same source as the page's field display conditions. */
     ...remoteEndpointArgs(task),
     ...Object.entries(task.params).flatMap(([k, v]) => {
@@ -2761,10 +2857,29 @@ function scriptSummary(t: ScriptTask): string | undefined {
 }
 
 /** Tail of output.log in the task directory (restores the log buffer after restart; empty when the file is missing) */
+/** Read the tail of a file (bounded byte window) so restoring large logs on startup does not read whole files synchronously. */
+function readTailText(file: string, maxBytes = 512 * 1024): string {
+  const st = statSync(file);
+  const length = Math.min(st.size, maxBytes);
+  const fd = openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(length);
+    readSync(fd, buf, 0, length, st.size - length);
+    let text = buf.toString('utf-8');
+    if (st.size > length) {
+      /* The window may start mid-line/mid-UTF8 character: drop the first partial line. */
+      const nl = text.indexOf('\n');
+      if (nl >= 0) text = text.slice(nl + 1);
+    }
+    return text;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function readTaskLogTail(dir: string, cap = 500): string[] {
   try {
-    const lines = readFileSync(join(dir, 'output.log'), 'utf-8').split('\n').filter(Boolean);
-    return lines.slice(-cap);
+    return readTailText(join(dir, 'output.log')).split('\n').filter(Boolean).slice(-cap);
   } catch {
     return [];
   }
@@ -2983,7 +3098,7 @@ function publicScriptTask(t: ScriptTask) {
 /* Script orphan adoption (aligned with training/deploy adoption): live scripts are rebuilt into the list from the pid in meta (log restored from the output.log tail); scripts that ended during the restart are finalized by exit_code (done/failed if present, failed-lost otherwise), and undelivered wakeups are re-pushed to the originating conversation. Tasks whose final state was already delivered are not rebuilt - they stay on disk as history so the list does not grow unboundedly. */
 function readScriptLogTail(id: string): string[] {
   try {
-    const lines = readFileSync(join(scriptTaskDir(id), 'output.log'), 'utf-8')
+    const lines = readTailText(join(scriptTaskDir(id), 'output.log'))
       .split('\n')
       /* Scripts may emit tqdm progress frames too (\r-separated); split them the same way as the in-memory log */
       .flatMap((l) => l.split('\r'))
@@ -3138,6 +3253,8 @@ interface ResearchSession {
   events: Array<{ at: string; kind: string; text: string }>;
   /** Event history (append-only; display source of the research page event stream; same cap of 200) */
   eventLog: Array<{ at: string; kind: string; text: string }>;
+  /* Merge-window stamp: Date.now() when the queue went empty -> non-empty (set by pushResearchEvent, cleared by takeResearchEvents). Readers fall back with ?? now - old session files lack the field. */
+  firstPendingAt?: number;
   /* Stall sentinel bookkeeping: stallSince = start of the continuous no-in-flight-tasks period (ms timestamp, reset to zero whenever anything is in flight); lastStallAt = time of the last stall event (1h cooldown to prevent event flooding). Old session files lack both fields - readers all fall back with ?? 0. */
   stallSince?: number;
   lastStallAt?: number;
@@ -3293,40 +3410,79 @@ function researchNow(): string {
   return localStamp();
 }
 
-function pushResearchEvent(id: string, kind: string, text: string): Promise<void> {
+/* Merge window of the wakeup queue: a burst landing within the window (train-done + script event, several transitions in one watcher tick) is delivered as ONE synthetic user message instead of one wakeup turn each - the turn, not the event text, is the dominant token cost. Both consumers (turnTimer tick and the chat page's consume=1 poll) share the guard via takeResearchEvents; the stamp is lost on restart / pre-existing sessions lack it, and the ?? 0 fallback ("arrived long ago") drains immediately. */
+const RESEARCH_MERGE_WINDOW_MS = 30_000;
+/* Isolation window: a lone event (serial chains - the typical custom loop fires one event per ~90s) releases after this much silence instead of waiting out the full merge window; a burst keeps refreshing lastPendingAt, so the merge window still batches it. The turnTimer ticks every 5s, so the effective first-response latency of a lone event is one tick (5-10s) instead of one merge window (30-35s). */
+const RESEARCH_ISOLATION_WINDOW_MS = 5_000;
+
+function pushResearchEvent(
+  id: string,
+  kind: string,
+  text: string,
+  opts: { notifyOnly?: boolean } = {},
+): Promise<void> {
   return mutateResearch(id, (s) => {
     const e = { at: researchNow(), kind, text };
-    s.events.push(e);
-    if (s.events.length > 200) s.events.splice(0, s.events.length - 200);
+    /* notifyOnly: display history only - informational events (during-eval trend, parallel interim notice) must not wake a turn the model can do nothing with */
+    if (!opts.notifyOnly) {
+      if (!s.events.length) s.firstPendingAt = Date.now();
+      s.lastPendingAt = Date.now();
+      s.events.push(e);
+      if (s.events.length > 200) s.events.splice(0, s.events.length - 200);
+    }
     s.eventLog.push(e);
     if (s.eventLog.length > 200) s.eventLog.splice(0, s.eventLog.length - 200);
   }).then(() => undefined);
 }
 
-/** Take the research session's pending events (consume = delete); the only consumer is turnTimer (starts engine wakeup turns) */
+/** Take the research session's pending events (consume = delete). Consumers: the turnTimer (starts engine wakeup turns) and the chat page's consume=1 poll - both go through here, so the merge windows gate them uniformly. Two-window release: take nothing while the backlog is younger than the merge window AND the newest event is inside the isolation window (a burst mid-stream); a lone event goes silent past the isolation window and drains immediately, while a sustained burst hits the merge-window ceiling and drains as one batch. Within the window nothing is taken (the caller sees an empty queue and retries next tick/poll); taken stamps clear on drain. A lost stamp (restart / pre-existing session) falls back to "arrived long ago" and drains immediately. */
 async function takeResearchEvents(id: string): Promise<ResearchSession['events']> {
   let taken: ResearchSession['events'] = [];
   await mutateResearch(id, (x) => {
+    if (
+      x.events.length &&
+      Date.now() - (x.firstPendingAt ?? 0) < RESEARCH_MERGE_WINDOW_MS &&
+      Date.now() - (x.lastPendingAt ?? 0) < RESEARCH_ISOLATION_WINDOW_MS
+    )
+      return;
     taken = x.events;
     x.events = [];
+    x.firstPendingAt = undefined;
+    x.lastPendingAt = undefined;
   }, { touch: false });
   return taken;
 }
 
-/** Take that conversation's pending script events (consume = delete + persisted in sync); the only consumer is turnTimer */
+/** Take that conversation's pending script events (consume = delete + persisted in sync); the only consumer is turnTimer. Merge discipline: a single pending event releases immediately (a script completion usually demands an action, and the serial chain would otherwise pay a full window of pure latency), and only a pile-up is held for one window so parallel-eval bursts merge into one wakeup turn. Research-channel windows live in takeResearchEvents - the two queues are independent. */
+const CONV_EVENT_MERGE_WINDOW_MS = 10_000;
+/* Stamp per conv, set on first sight of a pile-up (in-memory only; a restored queue re-stamps on the next tick, which just adds one window of delay - the safe direction) */
+const convPendingAt = new Map<string, number>();
 function takeConvEvents(conv: string): { text: string; modelId?: string }[] {
-  const events = convEvents.get(conv) ?? [];
+  const queue = convEvents.get(conv) ?? [];
+  if (!queue.length) {
+    convPendingAt.delete(conv);
+    return [];
+  }
+  if (queue.length > 1) {
+    const stamped = convPendingAt.get(conv);
+    if (stamped === undefined) {
+      convPendingAt.set(conv, Date.now());
+      return [];
+    }
+    if (Date.now() - stamped < CONV_EVENT_MERGE_WINDOW_MS) return [];
+  }
   convEvents.delete(conv);
+  convPendingAt.delete(conv);
   saveWakeup();
-  return events;
+  return queue;
 }
 
 /* Turn engine handle (created in configureServer): a module-level variable so middleware (turn submit, SSE subscribe, approval API) and the watcher (stall in-flight check) can reference it. */
 let engine: TurnEngineHandle | null = null;
 
-/** List omits events / eventLog (fetched separately for payload size) */
+/** List omits events / eventLog / firstPendingAt / lastPendingAt (server-internal bookkeeping; fetched separately for payload size) */
 function publicResearchSession(s: ResearchSession) {
-  const { events: _events, eventLog: _log, ...rest } = s;
+  const { events: _events, eventLog: _log, firstPendingAt: _pending, lastPendingAt: _pendingLatest, ...rest } = s;
   return rest;
 }
 
@@ -3439,6 +3595,13 @@ function extractEvalScore(
     }
   }
   return null;
+}
+
+/** during-mode trend line for actionable events (replaces the retired during-eval per-step wakeups): last 5 points, empty when the log carries no eval lines */
+function duringTrend(log: string[], metricName: string): string {
+  const scores = parseDuringEvalScores(log, metricName);
+  if (!scores.length) return '';
+  return `训练中评测轨迹：${scores.slice(-5).map((x) => `step ${x.step}=${x.score}`).join(' → ')}`;
 }
 
 /** during mode: parse `step N  eval: {'metric': v, ...}` lines from the training log */
@@ -3631,6 +3794,7 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
         session.id,
         'during-eval',
         `训练中评测（step ${last.step}）：${session.evalPlan.metric.metricName} = ${last.score}。训练仍在进行，无需行动，仅供掌握趋势。`,
+        { notifyOnly: true },
       );
     }
     return;
@@ -3656,7 +3820,8 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
         await pushResearchEvent(
           session.id,
           'parallel-eval',
-          `检测到新 checkpoint ${latest.name}，已并行启动中期评测（卡 ${free.index}）。训练继续，评测结果会另行事件通知。`,
+          `检测到新 checkpoint ${latest.name}，已并行启动中期评测（卡 ${free.index}），结果可在评测任务页查看。训练继续，收口以训练完成后的最终评测为准。`,
+          { notifyOnly: true },
         );
       }
     }
@@ -3665,10 +3830,11 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
   if (task.status !== 'done') return;
   /* custom metric: scoring is on the model side (custom judge script / run_script) and swift eval cannot run it (the dataset is a custom identifier, not a benchmark name). On training completion push a train-done event instead and hand evaluation back to the model: it runs its own scoring script against the latest checkpoint (script completion wakes the conv separately), records the score via update_research, and compares it with the threshold itself. Set evaluating (watchResearchEval quietly skips without evalTaskId) to prevent duplicate pushes this tick. */
   if (session.evalPlan.metric.kind === 'custom') {
+    const trend = duringTrend(task.log, session.evalPlan.metric.metricName);
     await pushResearchEvent(
       session.id,
       'train-done',
-      `迭代 ${it.index} 训练完成。metric 是自定义判分（${session.evalPlan.metric.metricName}，阈值 ${session.evalPlan.threshold}${session.evalPlan.direction === 'lower' ? ' 以下' : ' 以上'}）：用自己的评测脚本对最新 checkpoint 打分（run_script 后台跑，完成后会自动通知），分数经 update_research 写进该迭代的 score；达标→总结成果并置 done，未达标且预算内→调整方案后 start_train 下一迭代。`,
+      `迭代 ${it.index} 训练完成。metric 是自定义判分（${session.evalPlan.metric.metricName}，阈值 ${session.evalPlan.threshold}${session.evalPlan.direction === 'lower' ? ' 以下' : ' 以上'}）：用自己的评测脚本对最新 checkpoint 打分（run_script 后台跑，完成后会自动通知），分数经 update_research 写进该迭代的 score；达标→总结成果并置 done，未达标且预算内→调整方案后 start_train 下一迭代。${trend ? `\n${trend}` : ''}`,
     );
     await mutateResearch(session.id, (s) => {
       s.status = 'evaluating';
@@ -3679,12 +3845,12 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
   if (session.evalPlan.mode === 'during') {
     const scores = parseDuringEvalScores(task.log, session.evalPlan.metric.metricName);
     const score = scores.length ? scores[scores.length - 1].score : null;
-    await finalizeResearchIteration(session, it.index, score, '训练完成（训练中评测口径）');
+    await finalizeResearchIteration(session, it.index, score, '训练完成（训练中评测口径）', duringTrend(task.log, session.evalPlan.metric.metricName));
     return;
   }
   /* Remote form: the checkpoint lives on the server (twinkle:// URI) and is scored through the same gateway with adapter_uri - no local card, no local checkpoint directory */
   if (task.params.mode === 'remote') {
-    const endpoint = effectiveRemoteEndpoint(task);
+    const endpoint = taskRemoteEndpoint(task);
     const block = async (text: string): Promise<void> => {
       await pushResearchEvent(session.id, 'eval-blocked', text);
       await mutateResearch(session.id, (s) => {
@@ -3804,6 +3970,8 @@ async function finalizeResearchIteration(
   index: number,
   score: number | null,
   label: string,
+  /* Optional during-mode trajectory line: the trend info the retired per-step wakeups used to carry, now folded into the actionable event */
+  trend?: string,
 ): Promise<void> {
   if (score === null || !Number.isFinite(score)) {
     await pushResearchEvent(
@@ -3828,7 +3996,7 @@ async function finalizeResearchIteration(
     await pushResearchEvent(
       session.id,
       'pass',
-      `${label}：${session.evalPlan.metric.metricName} = ${score}${delta}，达到阈值 ${session.evalPlan.threshold}。研究达标——总结成果（最终 checkpoint 路径、各轮分数、数据版本谱系）给用户；可用 deploy_checkpoint 把最佳 checkpoint 直接部署成可对话服务（LoRA 免合并）或 export_checkpoint 固化/推 Hub，并用 update_research 置 done。${saveReminder}`,
+      `${label}：${session.evalPlan.metric.metricName} = ${score}${delta}，达到阈值 ${session.evalPlan.threshold}。研究达标——总结成果（最终 checkpoint 路径、各轮分数、数据版本谱系）给用户；可用 deploy_checkpoint 把最佳 checkpoint 直接部署成可对话服务（LoRA 免合并）或 export_checkpoint 固化/推 Hub，并用 update_research 置 done。${trend ? `\n${trend}` : ''}${saveReminder}`,
     );
     await mutateResearch(session.id, (s) => {
       s.status = 'done';
@@ -3842,7 +4010,7 @@ async function finalizeResearchIteration(
     await pushResearchEvent(
       session.id,
       'budget',
-      `${label}：${session.evalPlan.metric.metricName} = ${score}${delta}，未达阈值 ${session.evalPlan.threshold}，且预算（${usedIter}/${session.budget.maxIterations} 轮）已用尽。停止迭代，向用户汇报各轮分数与判断（是数据问题还是方案上限），并用 update_research 置 escalated。${saveReminder}`,
+      `${label}：${session.evalPlan.metric.metricName} = ${score}${delta}，未达阈值 ${session.evalPlan.threshold}，且预算（${usedIter}/${session.budget.maxIterations} 轮）已用尽。停止迭代，向用户汇报各轮分数与判断（是数据问题还是方案上限），并用 update_research 置 escalated。${trend ? `\n${trend}` : ''}${saveReminder}`,
     );
     await mutateResearch(session.id, (s) => {
       s.status = 'escalated';
@@ -3899,7 +4067,10 @@ async function adoptOrphanTrainTasks(): Promise<void> {
   for (const [outputDir, { pid, argv }] of byOutput) {
     const segs = outputDir.split(sep).filter(Boolean);
     const id = segs.length >= 2 && segs[segs.length - 1] === 'output' ? segs[segs.length - 2] : `adopted-${pid}`;
-    if (trainTasks.has(id)) continue;
+    /* History loads synchronously before this async adoption, so a terminal history entry with the
+       same id may already be in the map: a live process is newer truth and replaces it. Only an
+       in-memory running task (already handled) is skipped. */
+    if (trainTasks.get(id)?.status === 'running') continue;
     const joined = argv.join(' ');
     const taskType = (joined.match(/swift\.dev\.cli\.(sft|pt|rl)/)?.[1] ?? 'sft') as TrainTask['taskType'];
     const pick = (flag: string): string | undefined => {
@@ -4476,7 +4647,7 @@ function swiftApiPlugin(): Plugin {
           const n = (loadTrainbenchSettings() as { chatDefaults?: { contextLength?: unknown } }).chatDefaults?.contextLength;
           return typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : 100_000;
         },
-        uiLocale: () => ((loadTrainbenchSettings() as { locale?: string }).locale === 'en' ? 'en' : 'zh'),
+        uiLocale: () => ((loadTrainbenchSettings() as { locale?: string }).locale === 'zh' ? 'zh' : 'en'),
         readExperimentsHead: () => {
           try {
             return readFileSync(join(workspaceRoot(), 'EXPERIMENTS.md'), 'utf-8').split('\n').slice(0, 60).join('\n');
@@ -4494,13 +4665,17 @@ function swiftApiPlugin(): Plugin {
           });
         },
       });
-      /* Restart recovery, three steps, order is semantics: adoption (live processes, latest truth) first, script TTL cleanup in the middle, history index (final-state snapshots, older truth) last - live tasks with the same id override stale final states in history. Cleanup sits in the middle because it deletes workspace script source files and its reference check needs adoption to first load live tasks (e.g. running) that are not in history into memory. */
+      /* Restart recovery: synchronous history + script adoption/cleanup must complete during
+         configureServer so the very first /api/train poll already sees historical tasks (async
+         process probes below used to run first, leaving early polls empty until pgrep/deploy probes
+         finished). Loaded history entries skip ids already restored (live adopted scripts); async
+         training/deploy adoption later overwrites any stale terminal entry with the live process. */
+      adoptOrphanScriptTasks();
+      pruneScriptHistory();
+      loadHistory();
       void (async () => {
         await adoptOrphanDeploys();
         await adoptOrphanTrainTasks();
-        adoptOrphanScriptTasks();
-        pruneScriptHistory();
-        loadHistory();
       })();
       /* Research watcher: ticks every 2s watching training/eval state transitions; conclusions go to the event queue. Clear the timer on server shutdown - a vite config restart reruns configureServer in the same process and without cleanup watchers would stack. */
       const researchTimer = setInterval(() => void researchTick(), 2000);
@@ -4558,6 +4733,14 @@ function swiftApiPlugin(): Plugin {
       }, 5000);
       server.httpServer?.on('close', () => clearInterval(turnTimer));
       /* Troubleshooting discriminator (frontmost): every incoming /api request leaves one line - any request reaching the container is recorded, to adjudicate whether 'error reported but no server trace' failures belong to the browser/gateway layer (never arrived) or the middleware routing layer (arrived but handled elsewhere). */
+      /* ModelScope Studio's FC ingress rejects DELETE/PATCH with 403 ("unauthorized method") before requests reach this server. The browser sends POST + x-http-method-override instead; restore the real method before logging/routing so every route stays unchanged. */
+      server.middlewares.use((req, _res, next) => {
+        const override = String(req.headers['x-http-method-override'] ?? '').trim().toUpperCase();
+        if (req.method === 'POST' && (override === 'DELETE' || override === 'PATCH') && req.url?.startsWith('/api/')) {
+          req.method = override;
+        }
+        next();
+      });
       server.middlewares.use((req, _res, next) => {
         if (req.url?.startsWith('/api/')) {
           console.log(`[api-req] ${req.method} ${req.url}`);
@@ -4863,7 +5046,7 @@ function swiftApiPlugin(): Plugin {
             const body = await readJsonBody(req);
             const { id, model, engine, servedName, adapters, mergeLora } = startDeployTask(body);
             const port = Number(body.port) > 0 ? Number(body.port) : await pickFreePort(8100);
-            /* Two GPU allocation modes: local GPU picks go into CUDA_VISIBLE_DEVICES; cluster mode only declares a GPU count (remote resources are scheduled by the cluster, no local CUDA restriction). The authoritative entry for the GPU count is --nproc_per_node (DeviceGroup ranks in the sampler): Ray assigns N GPUs to the sampler actor accordingly, and the vLLM engine derives tensor parallelism from the actor's visible GPUs. Passing only --vllm_tensor_parallel_size does not work - it is merely an engine-level declaration and does not make Ray assign more GPUs; if the actor still gets one GPU, TP>1 is guaranteed to fail the assertion (visible devices 1 < local_world_size N). */
+            /* Two GPU allocation modes: local GPU picks go into CUDA_VISIBLE_DEVICES; cluster mode only declares a GPU count (remote resources are scheduled by the cluster, no local CUDA restriction). The authoritative entry for the card count is --parallel_spec (the sampler DeviceGroup's ranks: dp replicas x tp x pp must equal the cards): Ray assigns that many GPUs to the sampler actor accordingly, and the engine's tensor parallelism is the tp axis of the same spec. Passing only --vllm_tensor_parallel_size does not work - it is merely an engine-level declaration and does not make Ray assign more GPUs; if the actor still gets one GPU, TP>1 is guaranteed to fail the assertion (visible devices 1 < local_world_size N). */
             const gpus = Array.isArray(body.gpus)
               ? [...new Set(body.gpus.map(Number).filter((n) => Number.isInteger(n) && n >= 0))].sort(
                   (a, b) => a - b,
@@ -4940,7 +5123,13 @@ function swiftApiPlugin(): Plugin {
               /* Merge a single adapter into the weights: merged at startup, requests skip adapter routing */
               ...(mergeLora ? ['--merge_lora', 'true'] : []),
               '--port', String(port),
-              ...(nproc > 1 ? ['--nproc_per_node', String(nproc)] : []),
+              /* Card count and engine width form one layout (same rule as deploySpecFlags in src/api/deploy.ts): dp is the replica count, tp/pp the width of one engine worker, replicas x width = cards */
+              ...(nproc > 1
+                ? [
+                    '--parallel_spec',
+                    `dp${nproc / ((parallelTp ?? 1) * (parallelPp ?? 1))}${parallelTp ? `tp${parallelTp}` : ''}${parallelPp ? `pp${parallelPp}` : ''}`,
+                  ]
+                : []),
               /* An explicit address connects to an existing cluster; empty isolates a per-task cluster via RAY_TMPDIR */
               ...(rayAddress ? ['--ray_address', rayAddress] : []),
               /* Parallelism mapped per engine (same source as the frontend parallelFlags): emitted only when TP/PP > 1 or EP is enabled */
@@ -5023,6 +5212,20 @@ function swiftApiPlugin(): Plugin {
             return;
           }
           if (req.method === 'DELETE' && taskId) {
+            /* purge=1: really remove the record — task table entry + history index entry (list page delete button; plain DELETE stays the stop operation). Idempotent on unknown ids; refused while starting/running (stop first, otherwise the record would outlive its process supervision). A deployment leaves no artifact directory: stopping already removed the models.json registration, so removing the record cleans up everything there is. */
+            if (new URL(req.url, 'http://local').searchParams.get('purge') === '1') {
+              const task = deployTasks.get(taskId);
+              if (task && (task.status === 'starting' || task.status === 'running')) {
+                res.statusCode = 409;
+                res.end(JSON.stringify({ error: errMsg('任务仍在运行，请先停止再删除记录', 'Task is still running - stop it before deleting the record') }));
+                return;
+              }
+              if (task) deployTasks.delete(taskId);
+              removeHistory('deploy', taskId);
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ ok: true }));
+              return;
+            }
             const task = deployTasks.get(taskId);
             if (!task) {
               res.statusCode = 404;
@@ -5030,19 +5233,20 @@ function swiftApiPlugin(): Plugin {
               return;
             }
             if (task.status === 'starting' || task.status === 'running') {
-              /* A normal task has a child-process handle, and the exit callback after kill sets stopped and removes the registration; a restart-adopted orphan has no handle, only the recorded pid - finish it up actively after kill. */
+              /* Mark stopped BEFORE kill: the exit callback judges a task whose state is still live by exit code (non-zero = failed), so the flip must land first -- same convention as the train/script stop paths. A normal task has a child-process handle; a restart-adopted orphan has no handle, only the recorded pid - finish it up actively after kill. */
+              task.status = 'stopped';
+              task.updatedAt = touchStamp();
+              pushLog(task, errMsg('[TrainBench] 用户停止部署', '[TrainBench] Deploy stopped by user'));
               if (task.proc) {
                 task.proc.kill('SIGTERM');
               } else if (task.pid) {
                 try {
                   process.kill(task.pid, 'SIGTERM');
                 } catch {
-                  /* Process already gone: finalize directly */
+                  /* Process already gone: finalized above */
                 }
-                task.status = 'stopped';
-                task.updatedAt = touchStamp();
-                unregisterDeployedModel(task);
               }
+              unregisterDeployedModel(task);
             }
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ ok: true }));
@@ -5238,6 +5442,26 @@ function swiftApiPlugin(): Plugin {
             return;
           }
           if (req.method === 'DELETE' && seg0) {
+            /* purge=1: really remove the record — task table entry + history index entry (list page delete button; plain DELETE stays the stop operation). Idempotent on unknown ids; refused while starting/running (stop first, otherwise the record would outlive its supervision). Result files under the run directory stay on disk: deleting the record is not deleting the artifacts. */
+            if (new URL(req.url, 'http://local').searchParams.get('purge') === '1') {
+              const task = evalTasks.get(seg0);
+              /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
+              if (task && !taskOwnedBy(req, task.owner)) {
+                res.statusCode = 404;
+                res.end(JSON.stringify({ error: 'unknown eval task' }));
+                return;
+              }
+              if (task && (task.status === 'starting' || task.status === 'running')) {
+                res.statusCode = 409;
+                res.end(JSON.stringify({ error: errMsg('任务仍在运行，请先停止再删除记录', 'Task is still running - stop it before deleting the record') }));
+                return;
+              }
+              if (task) evalTasks.delete(seg0);
+              removeHistory('eval', seg0);
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ ok: true }));
+              return;
+            }
             const task = evalTasks.get(seg0);
             /* Exhibition mode: another visitor's task answers 404 (ids cannot be probed) */
             if (task && !taskOwnedBy(req, task.owner)) {
@@ -5407,6 +5631,20 @@ function swiftApiPlugin(): Plugin {
             return;
           }
           if (req.method === 'DELETE' && seg0) {
+            /* purge=1: really remove the record — task table entry + history index entry (list page delete button; plain DELETE stays the stop operation). Idempotent on unknown ids; refused while running (stop first). Exported weight directories stay on disk: deleting the record is not deleting the artifacts. */
+            if (new URL(req.url, 'http://local').searchParams.get('purge') === '1') {
+              const task = exportTasks.get(seg0);
+              if (task && task.status === 'running') {
+                res.statusCode = 409;
+                res.end(JSON.stringify({ error: errMsg('任务仍在运行，请先停止再删除记录', 'Task is still running - stop it before deleting the record') }));
+                return;
+              }
+              if (task) exportTasks.delete(seg0);
+              removeHistory('export', seg0);
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ ok: true }));
+              return;
+            }
             const task = exportTasks.get(seg0);
             if (!task) {
               res.statusCode = 404;
@@ -5486,11 +5724,11 @@ function swiftApiPlugin(): Plugin {
         }
       });
 
-      /* Launch mode: GET /api/mode -> { mode, serverBaseUrl }. The frontend reads it once at boot to decide the demo form and
-         to prefill the settings page's twinkle-server address with the deployment default (TRAINBENCH_SERVER_BASE_URL, '' when unset). Note the mount path is a string prefix of /api/models ('mode' + 'ls'), so it must be registered after /api/models - all branches there terminate the response, so the ordering here does not intercept. */
+      /* Launch mode: GET /api/mode -> { mode, serverBaseUrl, locale }. The frontend reads it once at boot to decide the demo form,
+         to prefill the settings page's twinkle-server address with the deployment default (TRAINBENCH_SERVER_BASE_URL, '' when unset), and to seed the UI language default (TRAINBENCH_LANGUAGE). Note the mount path is a string prefix of /api/models ('mode' + 'ls'), so it must be registered after /api/models - all branches there terminate the response, so the ordering here does not intercept. */
       server.middlewares.use('/api/mode', (_req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ mode: launchMode(), serverBaseUrl: serverBaseEnv() }));
+        res.end(JSON.stringify({ mode: launchMode(), serverBaseUrl: serverBaseEnv(), locale: launchLocale() }));
       });
 
       /* Hub source and lock state: GET /api/hub -> { hub, locked }. locked = TRAINBENCH_HUB was set at startup - integrated deployments pin the hub in the environment, and the settings page disables the toggle accordingly (changes would be overridden by env; better to state it than let the user edit in vain). */
@@ -5499,10 +5737,10 @@ function swiftApiPlugin(): Plugin {
         res.end(JSON.stringify({ hub: hubMode(), locked: hubEnvLocked() }));
       });
 
-            /* Remote listings: token = the visitor's x-swift-api-key header (expo), else the machine-side key (normal). Endpoint: query base (honored only with a header token - never forward the machine-side key to a caller-chosen URL) > settings serverBaseUrl > TRAINBENCH_SERVER_BASE_URL > hub default.
-         400 without a credential, 502 on an upstream error. */
+      /* Remote listings: LoRAs are visitor-scoped, so they always use the visitor's x-swift-api-key header when present. Model capabilities are server-wide: if a visitor token is rejected by the machine-configured endpoint, retry with the machine-side server key. A visitor-selected endpoint only ever receives the visitor's token. Endpoint: query base (honored only with a header token) > settings serverBaseUrl > TRAINBENCH_SERVER_BASE_URL > hub default. 400 without a credential, 502 on an upstream error. */
       const remoteListing = (
         load: (endpoint: { baseUrl: string; apiKey: string }) => Promise<Record<string, unknown>>,
+        opts: { fallbackMachineServerKey?: boolean } = {},
       ) =>
         async (req: { headers: Record<string, string | string[] | undefined>; url?: string }, res: ServerResponse) => {
           res.setHeader('Content-Type', 'application/json');
@@ -5511,13 +5749,29 @@ function swiftApiPlugin(): Plugin {
             const headerKey = String(req.headers['x-swift-api-key'] ?? '').trim();
             const visitorKey = headerKey === MASK ? '' : headerKey;
             const callerBase = visitorKey ? (new URL(req.url ?? '', 'http://localhost').searchParams.get('base') ?? '').trim() : '';
+            const saved = loadTrainbenchSettings();
+            const machineServerKey = String(saved.serverApiKey ?? '').trim();
+            const machineBase = String(saved.serverBaseUrl ?? '').trim() || serverBaseEnv() || twinkleDefaultBase();
+            const machineEndpoint = launchMode() === 'expo' || !callerBase || twinkleApiBase(callerBase) === twinkleApiBase(machineBase);
+            /* Capabilities are read-only and not visitor-scoped. Keep visitor auth first; only an
+               auth failure on the machine endpoint may retry with the dedicated server key. Never send
+               that key to a caller-chosen host. LoRA listings never take this fallback. */
+            const canFallback = opts.fallbackMachineServerKey && !!visitorKey && !!machineServerKey
+              && machineServerKey !== MASK && machineEndpoint;
             const endpoint = effectiveRemoteEndpoint({ params: { mode: 'remote', server_base_url: callerBase, server_api_key: visitorKey } });
             if (!endpoint?.apiKey) {
               res.statusCode = 400;
               res.end(JSON.stringify({ error: 'no credential: send x-swift-api-key or configure an MS token' }));
               return;
             }
-            res.end(JSON.stringify({ baseUrl: endpoint.baseUrl, ...(await load(endpoint)) }));
+            let value: Record<string, unknown>;
+            try {
+              value = await load(endpoint);
+            } catch (e) {
+              if (!canFallback || !/\b(401|403)\b/.test(String(e))) throw e;
+              value = await load({ ...endpoint, apiKey: machineServerKey });
+            }
+            res.end(JSON.stringify({ baseUrl: endpoint.baseUrl, ...value }));
           } catch (e) {
             res.statusCode = 502;
             res.end(JSON.stringify({ error: String(e instanceof Error ? e.message : e) }));
@@ -5527,7 +5781,7 @@ function swiftApiPlugin(): Plugin {
       /* Trainable models: GET /api/remote-models -> { models, baseUrl } */
       server.middlewares.use('/api/remote-models', remoteListing(async (ep) => ({
         models: await fetchRemoteModels(ep.baseUrl, ep.apiKey),
-      })));
+      }), { fallbackMachineServerKey: true }));
 
       /* LoRA checkpoints of the visitor's remote runs: GET /api/remote-loras -> { loras, baseUrl } */
       server.middlewares.use('/api/remote-loras', remoteListing(async (ep) => ({
@@ -5688,8 +5942,39 @@ function swiftApiPlugin(): Plugin {
       }, WORKFLOW_REAP_INTERVAL_MS);
       server.httpServer?.on('close', () => clearInterval(workflowReapTimer));
 
+      /* Prepare auth before session reuse as well as cold start: run submits an update declaration,
+         so a machine-endpoint graph must keep the key empty even when prewarm already booted the child. */
+      function prepareWorkflowRemoteAuth(graph: { resource?: any }): Record<string, string> {
+        if (graph.resource?.mode !== 'remote') return {};
+        const rawDeclKey = String(graph.resource?.server_api_key ?? '').trim();
+        const declKey = rawDeclKey === MASK ? '' : rawDeclKey;
+        const pref = remoteEndpointPref();
+        const prefKey = pref.apiKey.trim();
+        const configuredBase = pref.baseUrl || twinkleDefaultBase();
+        const endpoint = String(graph.resource?.server_url ?? '').trim() || configuredBase;
+        const machineKey = machineServerKeyFor(endpoint);
+        const msToken = String(loadTrainbenchSettings().msToken ?? '').trim();
+        const useMachineKey = !!machineKey
+          && (launchMode() === 'expo' || !declKey || declKey === msToken);
+        /* Expo declarations carry the visitor token, and normal-mode forms may auto-inject the MS
+           token. Neither authenticates to a machine-configured private gateway. Substitute the
+           dedicated machine key only for that exact endpoint, pass it through the child environment,
+           and keep it out of graph.json. A visitor-selected host never receives that key. */
+        if ((useMachineKey || rawDeclKey === MASK) && graph.resource) graph.resource.server_api_key = '';
+        const configuredEndpoint = twinkleApiBase(endpoint) === twinkleApiBase(configuredBase);
+        const authKey = useMachineKey ? machineKey : declKey || (configuredEndpoint ? prefKey : '');
+        /* An explicit declaration key is read from graph.json. Otherwise set the child token
+           explicitly, including an empty value, so a custom endpoint cannot inherit a machine token
+           from the parent environment. */
+        return useMachineKey || !declKey ? { TWINKLE_SERVER_TOKEN: authKey } : {};
+      }
+
       /* Only start/reuse the process; the call site acquires the busy lock before sending update/run. GPU allocation is part of the declared resource section: the session reads it from graph.json itself (CUDA_VISIBLE_DEVICES set inside the child for local GPU picks; ray.init(address) in cluster mode); the middleware sets up no separate GPU-pick channel. */
-      function ensureSession(key: string, graph: { nodes: any[]; edges: any[]; resource?: any }): WorkflowSession {
+      function ensureSession(
+        key: string,
+        graph: { nodes: any[]; edges: any[]; resource?: any },
+        remoteAuthEnv: Record<string, string> = prepareWorkflowRemoteAuth(graph),
+      ): WorkflowSession {
         const existing = workflowKeys.get(key);
         const live = existing ? workflowSessions.get(existing) : undefined;
         if (live && workflowSessionAlive(live)) {
@@ -5718,6 +6003,7 @@ function swiftApiPlugin(): Plugin {
             /* Same environment source as the other executors: the chosen interpreter's bin goes first on PATH (spawnEnv) */
             ...spawnEnv(),
             USE_SWIFT_V5: '1',
+            ...remoteAuthEnv,
           },
           stdio: ['pipe', 'pipe', 'pipe'],
         });
@@ -6034,7 +6320,7 @@ function swiftApiPlugin(): Plugin {
                   const alive = session && session.proc && session.proc.exitCode === null
                     && !['released', 'lost'].includes(session.state);
                   return {
-                    id: f.id, name: f.name, preset: f.preset, updatedAt: f.updatedAt,
+                    id: f.id, name: f.name, preset: f.preset, nameBy: f.nameBy, updatedAt: f.updatedAt,
                     ...(alive ? { session: { id: session!.id, state: session!.state } } : {}),
                   };
                 }),
@@ -6050,10 +6336,19 @@ function swiftApiPlugin(): Plugin {
               res.end(JSON.stringify({ error: tStatic('api.srvCanvasDeclarationRequired') }));
               return;
             }
+            if (!flowGraphHasCanvasParams(graph)) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: errMsg('图节点参数必须是参数数组（每项含 label 与 value）或省略——运行声明形态的 params 无法被编辑器渲染', 'graph node params must be an array of entries with label and value, or omitted — runtime declaration params cannot be rendered by the editor') }));
+              return;
+            }
             const now = new Date().toISOString();
+            /* An explicit name is user data (rename / script / YAML import → nameBy='user'); creation without one is auto naming ('auto', untitled fallback) so the list can render it live-translated instead of pinning a locale snapshot. The fallback picks the settings locale per write: tStatic's mirror stays zh on the node side (see static.ts). */
+            const explicitName = String(body?.name ?? '').trim();
             const flow: StoredFlow = {
               id: `flow-${randomUUID().slice(0, 8)}`,
-              name: String(body?.name ?? '').trim() || '未命名编排',
+              name: explicitName || errMsg('未命名编排', 'Untitled experiment'),
+              nameBy: explicitName ? 'user' : 'auto',
               preset: String(body?.preset ?? ''),
               graph,
               createdAt: now,
@@ -6079,7 +6374,17 @@ function swiftApiPlugin(): Plugin {
           }
           if (req.method === 'PUT') {
             const body = await readJsonBody(req);
-            if (typeof body?.name === 'string' && body.name.trim()) flow.name = body.name.trim();
+            /* Only an actual rename flips the marker: autosave echoes the unchanged name, and a same-value write must not demote an auto-named record to 'user' */
+            if (typeof body?.name === 'string' && body.name.trim() && body.name.trim() !== flow.name) {
+              flow.name = body.name.trim();
+              flow.nameBy = 'user';
+            }
+            if (body?.graph && Array.isArray(body.graph.nodes) && !flowGraphHasCanvasParams(body.graph)) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: errMsg('图节点参数必须是参数数组（每项含 label 与 value）或省略——运行声明形态的 params 无法被编辑器渲染', 'graph node params must be an array of entries with label and value, or omitted — runtime declaration params cannot be rendered by the editor') }));
+              return;
+            }
             if (body?.graph && Array.isArray(body.graph.nodes)) flow.graph = body.graph;
             flow.updatedAt = new Date().toISOString();
             saveFlows(flows);
@@ -6244,7 +6549,8 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
               res.end(JSON.stringify({ error: tStatic('api.srvRemoteLoraOnlyNodes', { nodes: warmFull.join('、') }) }));
               return;
             }
-            const session = ensureSession(key, graph);
+            const remoteAuthEnv = prepareWorkflowRemoteAuth(graph);
+            const session = ensureSession(key, graph, remoteAuthEnv);
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ id: session.id, state: session.state }));
             return;
@@ -6282,7 +6588,8 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             const mode = rawMode === 'component' || rawMode === 'full'
               ? rawMode : (target ? 'component' : 'full');
             const steps = Number.isInteger(body?.steps) ? body.steps : undefined;
-            const session = ensureSession(key, graph);
+            const remoteAuthEnv = prepareWorkflowRemoteAuth(graph);
+            const session = ensureSession(key, graph, remoteAuthEnv);
             if (['queued', 'running', 'stopping', 'releasing'].includes(session.state)) {
               res.statusCode = 409;
               res.setHeader('Content-Type', 'application/json');
@@ -6342,7 +6649,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             if (failure?.rebuild && !session.lastRun) {
               sendSessionCommand(session, { op: 'release' });
               session.state = 'released';
-              const fresh = ensureSession(key, graph);
+              const fresh = ensureSession(key, graph, remoteAuthEnv);
               fresh.state = 'queued';
               failure = await tryUpdate(fresh);
               if (!failure) {
@@ -6477,7 +6784,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             const remote = task.params.mode === 'remote';
             /* Remote form: checkpoints live in the server-side store (twinkle:// URI) and the local output is not enumerable — forward the server's training_runs API (run id parsed from the driver log echo). */
             if (remote) {
-              const endpoint = effectiveRemoteEndpoint(task);
+              const endpoint = taskRemoteEndpoint(task);
               if (!endpoint) {
                 res.statusCode = 409;
                 res.setHeader('Content-Type', 'application/json');
@@ -6562,15 +6869,15 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             const body = (await readJsonBody(req)) as { keep?: unknown };
             const keep = Number.isInteger(body.keep) && (body.keep as number) > 0 ? (body.keep as number) : 1;
             if (task.params.mode === 'remote') {
-              const endpoint = effectiveRemoteEndpoint(task);
+              const endpoint = taskRemoteEndpoint(task);
               if (!endpoint || !task.remoteRunId) {
                 res.statusCode = 409;
                 res.setHeader('Content-Type', 'application/json');
                 res.end(
                   JSON.stringify({
                     error: !endpoint
-                      ? 'remote 训练未配置 server 端点（任务级参数或全局偏好）'
-                      : 'server run id 尚未回显（训练还在启动或 adapter 未创建），无 checkpoint 可清理',
+                      ? tStatic('api.srvRemoteEndpointMissing')
+                      : tStatic('api.srvServerCheckpointNoRunId'),
                   }),
                 );
                 return;
@@ -6845,7 +7152,9 @@ if (req.method === 'POST' && !seg0) {
               if (TRAIN_OWNED_KEYS.has(k)) continue;
               if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') params[k] = v;
             }
-            /* Exhibition mode: the visitor's token is the remote credential (it lives in the browser, so the machine-side preference chain has nothing to offer), and a dataset that resolves on this machine belongs to someone else - only hub ids reach the remote service */
+            /* Exhibition mode: the visitor's token identifies the task owner. The training-endpoint
+               resolver may replace it with the machine server key for the configured private gateway;
+               a dataset that resolves on this machine belongs to someone else - only hub ids reach the remote service */
             if (launchMode() === 'expo') {
               const key = visitorKey(req);
               if (!key) {
@@ -6854,7 +7163,7 @@ if (req.method === 'POST' && !seg0) {
                 res.end(JSON.stringify({ error: tStatic('api.srvExpoTrainTokenRequired') }));
                 return;
               }
-              /* The visitor's token is the only remote-training credential here: a value coming from a stale snapshot or from a machine-side form must not outrank it */
+              /* The visitor's token is the default remote-training credential here: a value coming from a stale snapshot or from a machine-side form must not outrank it. remoteTrainingEndpoint substitutes the dedicated machine key only for the machine-configured gateway. */
               params.server_api_key = key;
               const localRefs = [...datasets, ...valDatasets].filter(isLocalDatasetRef);
               if (localRefs.length) {
@@ -6864,9 +7173,9 @@ if (req.method === 'POST' && !seg0) {
                 return;
               }
             }
-            /* rl's algorithm choice is --rl_type (a 12-value Literal on RLConfig.rl_type). Falls back to dpo when omitted (same as the CLI default); a value outside the Literal is rejected, otherwise it would only blow up at python parse time and TrainBench would just see a failed task. */
+            /* rl's algorithm choice is --rl_type (an 11-value Literal on RLConfig.rl_type). Falls back to dpo when omitted (same as the CLI default); a value outside the Literal is rejected, otherwise it would only blow up at python parse time and TrainBench would just see a failed task. */
             const RL_TYPES = new Set([
-              'dpo', 'orpo', 'simpo', 'kto', 'cpo', 'rm', 'ppo', 'grpo', 'gkd', 'opsd', 'mopd', 'rft',
+              'dpo', 'orpo', 'simpo', 'kto', 'cpo', 'rm', 'ppo', 'grpo', 'gkd', 'rft', 'real',
             ]);
             if (taskType === 'rl') {
               const rlType = params.rl_type === undefined ? 'dpo' : String(params.rl_type);
@@ -6909,7 +7218,7 @@ if (req.method === 'POST' && !seg0) {
             }
             /* Remote endpoint snapshot is pinned per task: task params > global preferences > hub defaults (ms→modelscope.cn/twinkle, hf→modelscope.ai/twinkle, read live per hubMode). The resolved result is written back to params.server_base_url — list/detail show where this training run actually runs, with the same field semantics as resume restoration (argv→params); credentials are not pinned (server_api_key keeps its injection chain via task params or global preferences). Reachability is probed before pinning: the CLI retries forever on an unreachable endpoint, so failing to connect within 3s rejects creation with 400 and the error is shown on the creation form. */
             if (params.mode === 'remote') {
-              const endpoint = effectiveRemoteEndpoint({ params });
+              const endpoint = remoteTrainingEndpoint({ params });
               if (endpoint) {
                 try {
                   await assertRemoteEndpointReachable(endpoint.baseUrl);
@@ -7034,7 +7343,7 @@ if (req.method === 'POST' && !seg0) {
               pushTrainLog(task, errMsg('[TrainBench] 用户停止训练', '[TrainBench] Training stopped by user'));
               /* Remote form: killing the local driver only stops the request source — the server-side training (adapter slot / queued task) is still alive and must be released explicitly. Forward stop_training (token auth + run id; no driver session needed); failures are logged loudly (invariant: stop must not pretend completion — when the server is unreachable it must be visible in the log). Once the driver is killed the session heartbeat stops; the server's expiry reclamation is the fallback when this channel is unavailable. */
               if (task.params.mode === 'remote') {
-                const endpoint = effectiveRemoteEndpoint(task);
+                const endpoint = taskRemoteEndpoint(task);
                 if (endpoint && task.remoteRunId) {
                   try {
                     await serverStopTraining(endpoint, task.model, task.remoteRunId);
@@ -7362,6 +7671,9 @@ if (req.method === 'POST' && !seg0) {
             const direction = plan.direction === 'lower' ? 'lower' : 'higher';
             const threshold = Number(plan.threshold);
             const maxIterations = Number(budget.maxIterations);
+            /* Exhibition cap: a visitor-driven loop occupies the shared twinkle-server round after round, so the requested budget is clamped to EXPO_RESEARCH_MAX_ROUNDS */
+            const rawMax = Number.isInteger(maxIterations) && maxIterations > 0 ? maxIterations : 3;
+            const budgetMax = launchMode() === 'expo' ? Math.min(rawMax, EXPO_RESEARCH_MAX_ROUNDS) : rawMax;
             const id = `research-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
             const session: ResearchSession = {
               id,
@@ -7385,7 +7697,7 @@ if (req.method === 'POST' && !seg0) {
                 threshold,
                 direction,
               },
-              budget: { maxIterations: Number.isInteger(maxIterations) && maxIterations > 0 ? maxIterations : 3 },
+              budget: { maxIterations: budgetMax },
               status: 'preparing',
               iterations: [],
               events: [],
@@ -7428,8 +7740,8 @@ if (req.method === 'POST' && !seg0) {
             let prevStatus: ResearchSession['status'] | undefined;
             const updated = await mutateResearch(seg0, (s) => {
               prevStatus = s.status;
-              /* Iteration snapshot before applying: at the end of the callback this identifies the score newly recorded by this PATCH (for the event history) */
-              const prevIters = s.iterations;
+              /* Iteration snapshot before applying: at the end of the callback this identifies the score newly recorded by this PATCH (for the event history). A per-field copy, not the array reference - the upsert branch merges in place via Object.assign, so a shared reference would compare the new score against itself and never record a scoring event */
+              const prevIters = s.iterations.map((it) => ({ ...it }));
               /* Rebinding the wake-up binding: research is often continued in a new session/column, so the binding follows the latest maintenance action (the update_research tool automatically attaches the current conv/model) and events are not delivered to an abandoned old session — the very shape of 'research stalls and can only be continued manually' */
               if (typeof body.convId === 'string' && body.convId.trim()) s.convId = body.convId.trim();
               if (typeof body.modelId === 'string' && body.modelId.trim()) s.modelId = body.modelId.trim();
@@ -7444,7 +7756,9 @@ if (req.method === 'POST' && !seg0) {
               if (typeof body.status === 'string' && STATUSES.has(body.status)) s.status = body.status as ResearchSession['status'];
               if (body.budget && typeof body.budget === 'object') {
                 const n = Number((body.budget as Record<string, unknown>).maxIterations);
-                if (Number.isInteger(n) && n > 0) s.budget.maxIterations = n;
+                if (Number.isInteger(n) && n > 0)
+                  /* Same exhibition cap as create: raising the budget to continue stays possible, up to EXPO_RESEARCH_MAX_ROUNDS */
+                  s.budget.maxIterations = launchMode() === 'expo' ? Math.min(n, EXPO_RESEARCH_MAX_ROUNDS) : n;
               }
               if (Array.isArray(body.iterations)) {
                 s.iterations = body.iterations
@@ -7463,6 +7777,26 @@ if (req.method === 'POST' && !seg0) {
                     ...(typeof x.evaluatedCkpt === 'string' && x.evaluatedCkpt ? { evaluatedCkpt: x.evaluatedCkpt } : {}),
                     ...(Number.isFinite(Number(x.lastEvalStep)) ? { lastEvalStep: Number(x.lastEvalStep) } : {}),
                   }));
+              }
+              /* Incremental ledger upsert (update_research / start_train): field-level merge by index - entries and fields not mentioned survive as-is, so the caller no longer echoes the whole array nor the watcher dedupe fields (evaluatedCkpt/lastEvalStep). Entries carrying only an index are dropped: iterations.length is the budget measure and a junk entry would inflate it. The whole-replace branch above stays for any legacy caller. */
+              if (Array.isArray(body.iterationsUpsert)) {
+                for (const raw of body.iterationsUpsert as Record<string, unknown>[]) {
+                  if (!raw || typeof raw !== 'object' || !Number.isInteger(raw.index)) continue;
+                  const idx = Number(raw.index);
+                  const entry: Partial<ResearchIteration> = {};
+                  if (typeof raw.dataVersion === 'string' && raw.dataVersion) entry.dataVersion = raw.dataVersion;
+                  if (typeof raw.trainTaskId === 'string' && raw.trainTaskId) entry.trainTaskId = raw.trainTaskId;
+                  if (typeof raw.evalTaskId === 'string' && raw.evalTaskId) entry.evalTaskId = raw.evalTaskId;
+                  if (typeof raw.note === 'string' && raw.note) entry.note = raw.note;
+                  if (raw.score !== null && raw.score !== undefined && raw.score !== '' && Number.isFinite(Number(raw.score))) entry.score = Number(raw.score);
+                  if (typeof raw.evaluatedCkpt === 'string' && raw.evaluatedCkpt) entry.evaluatedCkpt = raw.evaluatedCkpt;
+                  if (raw.lastEvalStep !== null && raw.lastEvalStep !== undefined && Number.isInteger(Number(raw.lastEvalStep))) entry.lastEvalStep = Number(raw.lastEvalStep);
+                  if (!Object.keys(entry).length) continue;
+                  const target = s.iterations.find((y) => y.index === idx);
+                  if (target) Object.assign(target, entry);
+                  else s.iterations.push({ index: idx, ...entry });
+                }
+                s.iterations.sort((a, b) => a.index - b.index);
               }
               if (body.trainConfig && typeof body.trainConfig === 'object') {
                 const tc = body.trainConfig as Record<string, unknown>;
@@ -8648,8 +8982,28 @@ function clientMayConnect(req: IncomingMessage): boolean {
   return address === '::1' || address.startsWith('127.') || allowedClientIps.has(address);
 }
 
+const isExpo = launchMode() === 'expo';
+
+/* Expo is a deployed read-only UI, not a development session. Reverse proxies used by HF/ModelScope
+ * Spaces drop idle WebSockets; Vite treats that abnormal close as a server restart and reloads the page.
+ * Do not inject its HMR client at all (ws=false alone only leaves connection errors in the console).
+ * TrainBench's live conversation stream uses HTTP SSE and does not depend on Vite HMR. */
+function expoStaticClientPlugin(): Plugin {
+  return {
+    name: 'trainbench:expo-static-client',
+    transformIndexHtml: {
+      order: 'post',
+      handler(html) {
+        return isExpo
+          ? html.replace(/\s*<script\b[^>]*\bsrc=["']\/@vite\/client["'][^>]*><\/script>/g, '')
+          : html;
+      },
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), swiftApiPlugin()],
+  plugins: [react(), tailwindcss(), swiftApiPlugin(), expoStaticClientPlugin()],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
@@ -8660,13 +9014,23 @@ export default defineConfig({
     port: 5180,
     strictPort: false,
     allowedHosts: anyoneMayConnect ? true : extraAllowedHosts,
-    // fs.inotify.max_user_watches is only 8192 on this machine and already used up by large-repo indexers,
-    // so inotify would crash with ENOSPC. TrainBench has few files of its own; polling is more robust.
-    watch: {
-      usePolling: true,
-      interval: 400,
-      /* Temp artifacts dropped by swift.dev in cwd (two forms: swift.dev.model.loader.base and an mmap-held .efc_..._swift.dev.model.loader.base variant with a random prefix): the root cause is fixed at task spawn's cwd, but legacy tasks started before the cwd change and adopted orphan deployments still write such files periodically with the TrainBench root as cwd, and the polling watch would treat them as source changes and trigger a full page reload (periodic white-screen flicker). Use a regex rather than a glob: the variant file starts with a dot and glob * does not match dotfiles by default. Source lives under src/, so a path containing 'swift.dev.' can only be this kind of artifact — no false positives. */
-      ignored: ['**/node_modules/**', '**/dist/**', '**/.git/**', /swift\.dev\./],
-    },
+    ...(isExpo
+      ? {
+          // Deployed expo instances never edit source through the browser. Avoid both proxy-disconnect
+          // reloads and full reloads from runtime artifacts written outside the source tree.
+          hmr: false,
+          ws: false,
+          watch: null,
+        }
+      : {
+          // fs.inotify.max_user_watches is only 8192 on this machine and already used up by large-repo indexers,
+          // so inotify would crash with ENOSPC. TrainBench has few files of its own; polling is more robust.
+          watch: {
+            usePolling: true,
+            interval: 400,
+            /* Temp artifacts dropped by swift.dev in cwd (two forms: swift.dev.model.loader.base and an mmap-held .efc_..._swift.dev.model.loader.base variant with a random prefix): the root cause is fixed at task spawn's cwd, but legacy tasks started before the cwd change and adopted orphan deployments still write such files periodically with the TrainBench root as cwd, and the polling watch would treat them as source changes and trigger a full page reload (periodic white-screen flicker). Use a regex rather than a glob: the variant file starts with a dot and glob * does not match dotfiles by default. Source lives under src/, so a path containing 'swift.dev.' can only be this kind of artifact — no false positives. */
+            ignored: ['**/node_modules/**', '**/dist/**', '**/.git/**', /swift\.dev\./],
+          },
+        }),
   },
 });

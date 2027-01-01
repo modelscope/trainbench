@@ -247,7 +247,7 @@ export function planFlags(plan: ParallelPlan, groups: PlannerGroup[]): Record<st
 
 /* ---------- Group card-count derivation (auto worldsize: cards = product of spec rank dims) ---------- */
 
-/** Group key -> segment-string index: model is segment 0; sampler takes a segment only when disaggregated (colocate overlays training cards, no segment); auxiliary groups expand per count (spread teachers / multiple orm, one segment each) */
+/** Group key -> segment-string index: model is segment 0; sampler takes a segment only when standalone (colocate overlays training cards, no segment); auxiliary groups expand per count (spread teachers / multiple orm, one segment each) */
 export function groupSegments(groups: PlannerGroup[], placement: RlPlacement['placement']): Record<string, number[]> {
   const map: Record<string, number[]> = {};
   let seg = 0;
@@ -255,7 +255,7 @@ export function groupSegments(groups: PlannerGroup[], placement: RlPlacement['pl
     if (g.key === 'model') {
       map.model = [seg++];
     } else if (g.key === 'sampler') {
-      map.sampler = placement === 'disaggregated' ? [seg++] : [];
+      map.sampler = placement === 'standalone' ? [seg++] : [];
     } else {
       map[g.key] = Array.from({ length: Math.max(1, g.count) }, () => seg++);
     }

@@ -10,8 +10,7 @@ cd /opt/trainbench/webui
 
 npm ci --no-audit --no-fund
 
-# Skills: single source of truth is the swift repo's skills/; fetch-skills defaults to
-# main and falls back to dev-swift-v5 while main is pre-5.0.
+# Skills: single source of truth is the swift repo's skills/; fetch-skills reads main.
 node scripts/fetch-skills.mjs
 
 systemctl restart TrainBench

@@ -25,19 +25,29 @@ function useRemoteListing<T>(
     let alive = true;
     // 换端点或凭据后不能继续显示上一服务的候选；同端点定时刷新仍保留旧结果。
     setItems(undefined);
-    const run = () =>
+    /* A failed first load (gateway/FC cold-start hiccup, upstream timeout) used to leave the
+       dropdown empty until the hourly refresh: retry with backoff until a load succeeds. */
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
+    const run = () => {
       load({ token, base })
         .then((got) => {
-          if (alive) setItems(got);
+          if (!alive) return;
+          failures = 0;
+          setItems(got);
         })
         .catch(() => {
-          /* Keeps the previous list */
+          if (!alive) return;
+          failures += 1;
+          retryTimer = setTimeout(run, Math.min(60_000, 5_000 * failures));
         });
+    };
     void run();
     const timer = setInterval(run, 60 * 60 * 1000);
     return () => {
       alive = false;
       clearInterval(timer);
+      if (retryTimer) clearTimeout(retryTimer);
     };
   }, [enabled, token, base, load]);
   return items;

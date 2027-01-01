@@ -102,6 +102,12 @@ export async function stopDeploy(id: string): Promise<void> {
   if (!res.ok) throw new Error(tStatic('api.stopFailed', { status: res.status }));
 }
 
+/** Delete a finished deployment's record from the list (task table entry + history index entry). Deployments leave no artifact directory (stopping already removed the model registration); refused while running/starting. */
+export async function deleteDeployRecord(id: string): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/deploy/${encodeURIComponent(id)}?purge=1`, { method: 'DELETE' });
+  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? tStatic('api.stopFailed', { status: res.status }));
+}
+
 /** Rename: only changes the display name in TrainBench; the task itself and the model registration are untouched */
 export async function renameDeploy(id: string, name: string): Promise<void> {
   const res = await fetch(`${apiBase()}/api/deploy/${encodeURIComponent(id)}`, {
@@ -129,4 +135,12 @@ export function parallelFlags(engine: string, v: { tp?: number; pp?: number; ep?
     ...(v.pp && v.pp > 1 ? [`${m.pp} ${v.pp}`] : []),
     ...(v.ep ? [`${m.ep} true`] : []),
   ];
+}
+
+/** Card count + engine width -> the deployment layout flag (--parallel_spec; same rule as spawnArgs in vite.config.ts). dp is the replica count and tp/pp the width of one engine worker, replicas x width being the card count; the card count alone names one replica per card. One card names nothing: swift then derives the layout from the engine flags. */
+export function deploySpecFlags(nproc: number, v: { tp?: number; pp?: number }): string[] {
+  if (!(nproc > 1)) return [];
+  const tp = v.tp && v.tp > 1 ? v.tp : 1;
+  const pp = v.pp && v.pp > 1 ? v.pp : 1;
+  return [`--parallel_spec dp${nproc / (tp * pp)}${tp > 1 ? `tp${tp}` : ''}${pp > 1 ? `pp${pp}` : ''}`];
 }

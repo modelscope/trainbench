@@ -11,13 +11,13 @@ import { MODULES } from '@/theme/modules';
 import { PageAssistant } from '@/components/PageAssistant';
 import { useSettings } from '@/settings/SettingsContext';
 import { mapTaskStatus, type TaskItem } from '@/mock/types';
-import { getDeployLog, listDeploys, renameDeploy, stopDeploy, type DeployTaskInfo } from '@/api/deploy';
+import { deploySpecFlags, getDeployLog, listDeploys, renameDeploy, stopDeploy, type DeployTaskInfo } from '@/api/deploy';
 import { useT } from '@/i18n';
 
 /** Backend deployment status -> detail page task status */
 function toTaskItem(t: DeployTaskInfo): TaskItem {
   const status = mapTaskStatus(t.status);
-  /* GPU count: number of selected cards in local mode, declared count in cluster mode; feeds --nproc_per_node */
+  /* GPU count: number of selected cards in local mode, declared count in cluster mode; feeds the --parallel_spec layout */
   const nproc = t.gpus?.length ?? t.gpuCount ?? 0;
   return {
     id: t.id,
@@ -28,7 +28,7 @@ function toTaskItem(t: DeployTaskInfo): TaskItem {
     runner: 'local',
     model: t.model,
     endpoint: `http://127.0.0.1:${t.port}/v1`,
-    /* Creation command: matches the arguments actually spawned by the vite task runner (which runs python -m swift.dev.cli.deploy, equivalent to swift deploy, with env vars pinning the v5 route), so the user can paste it into a terminal to reproduce the same service. Local mode is prefixed with CUDA_VISIBLE_DEVICES; cluster mode only passes the card count (remote cards are assigned by the cluster scheduler). The card count feeds --nproc_per_node (Ray gives the sampler N cards; tensor parallelism is derived by the engine from the visible cards) */
+    /* Creation command: matches the arguments actually spawned by the vite task runner (which runs python -m swift.dev.cli.deploy, equivalent to swift deploy, with env vars pinning the v5 route), so the user can paste it into a terminal to reproduce the same service. Local mode is prefixed with CUDA_VISIBLE_DEVICES; cluster mode only passes the card count (remote cards are assigned by the cluster scheduler). The card count and the engine width form one --parallel_spec layout (replicas x tp x pp = cards) */
     createCommand: [
       ...(t.gpus?.length ? [`CUDA_VISIBLE_DEVICES=${t.gpus.join(',')}`] : []),
       'USE_SWIFT_V5=1 swift deploy',
@@ -38,7 +38,7 @@ function toTaskItem(t: DeployTaskInfo): TaskItem {
         `--served_model_name ${t.servedName}`,
         ...(t.adapters?.length ? [`--adapters ${t.adapters.join(' ')}`] : []),
         `--port ${t.port}`,
-        ...(nproc > 1 ? [`--nproc_per_node ${nproc}`] : []),
+        ...deploySpecFlags(nproc, t),
         ...(t.plugins?.length ? [`--external_plugins ${t.plugins.join(' ')}`] : []),
         ...(t.extraArgs ? [t.extraArgs] : []),
       ].map((arg) => `    ${arg}`),
@@ -123,7 +123,8 @@ print(resp.choices[0].message.content)`;
   const overviewTab = (
     <>
       <div className="mb-4 flex flex-wrap gap-3">
-        <StatCell label={t('dp.serviceStatus')} value={running ? t('dp.online') : task?.status === 'FAILED' ? t('task.failed') : t('task.stopped')} />
+        {/* starting 阶段是真实的中间态:既非在线也非已停止,从原始 status(而非映射后的 task.status)区分 */}
+        <StatCell label={t('dp.serviceStatus')} value={running ? t('dp.online') : info?.status === 'starting' ? t('dp.starting') : task?.status === 'FAILED' ? t('task.failed') : t('task.stopped')} />
         <StatCell label={t('dp.engineLabel')} value={info?.engine ?? '—'} />
         <StatCell
           label="GPU"

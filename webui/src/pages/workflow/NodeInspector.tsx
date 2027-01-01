@@ -87,7 +87,7 @@ export function NodeInspector({
   apiKey?: string;
   /** The graph runs on a remote resource: model nodes train LoRA only (train_type=full is rejected at run) */
   remote?: boolean;
-  /** Models the remote server can train: suggestions of the model node's id field */
+  /** Models the remote server can train: the model node's model field is restricted to this list */
   remoteModels?: string[];
 }) {
   const def = nodeDefOf(node) ?? NODE_TYPES[node.type];
@@ -253,6 +253,21 @@ export function NodeInspector({
                           value={p.value}
                           onChange={(e) => onParamChange(node.id, i, e.target.value)}
                         />
+                      ) : remote && node.type === 'model' && p.label === 'model' ? (
+                        /* Remote model nodes may only use a base model advertised by the server. */
+                        <Select
+                          value={p.value}
+                          onValueChange={(v) => onParamChange(node.id, i, v)}
+                        >
+                          <SelectTrigger className="h-8 w-full">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {remoteModels.map((m) => (
+                              <SelectItem key={m} value={m}>{m}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
                       ) : p.options?.length ? (
                         /* Params with a registry enum (data format, loss kind, estimator, ...) get a dropdown: typing literals is error-prone and hides the valid values */
                         <Select
@@ -275,10 +290,6 @@ export function NodeInspector({
                       ) : (
                         <Input
                           className="h-8"
-                          /* Remote model node: the server's trainable models as native suggestions; free input stays */
-                          {...(remote && node.type === 'model' && p.label === 'model' && remoteModels.length
-                            ? { list: 'wf-remote-models' }
-                            : {})}
                           value={p.value}
                           onChange={(e) => onParamChange(node.id, i, e.target.value)}
                         />
@@ -293,14 +304,6 @@ export function NodeInspector({
             <div className="bg-secondary text-muted-foreground mt-3.5 rounded-[10px] px-3 py-2.5 text-xs leading-[19px]">
               {t(def.hint)}
             </div>
-          )}
-          {/* Suggestion list for the remote model node's id field (referenced by the Input's list attr) */}
-          {remote && node.type === 'model' && remoteModels.length > 0 && (
-            <datalist id="wf-remote-models">
-              {remoteModels.map((m) => (
-                <option key={m} value={m} />
-              ))}
-            </datalist>
           )}
         </div>
       )}

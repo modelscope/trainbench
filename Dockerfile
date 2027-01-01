@@ -75,6 +75,13 @@ RUN if [ "${FETCH_SKILLS}" = "1" ]; then \
 # then twinkle-kit, twinkle-client (v5 branch layout only), ms-swift - all editable from source.
 # torch goes through --extra-index-url, not --index-url: the torch index alone cannot serve
 # every dependency and build tool, and a +cpu build outranks the same PyPI version in pip's ordering.
+# torchvision rides the same command and index: transformers keeps it in the optional "vision" extra
+# and neither swift nor twinkle declares it, yet a VL processor builds its video sub-processor
+# unconditionally, so image-only use still raises ImportError without it. Installing it later from
+# the default index would pull a CUDA build and drag CUDA torch over the CPU one.
+# qwen_vl_utils is likewise undeclared by swift/twinkle, and stays inside this block so INSTALL_SWIFT=0
+# never references a venv that was not created. It needs no torch index (its dependencies are av,
+# packaging, pillow, requests) and brings the av that torchvision.io.read_video decodes with.
 RUN if [ "${INSTALL_SWIFT}" = "1" ]; then set -eu; \
       git clone --depth 1 --branch main "${SWIFT_REPO}" /opt/src/ms-swift; \
       if python3 -c "import sys; exec(open('/opt/src/ms-swift/swift/version.py').read()); sys.exit(0 if int(__version__.split('.')[0]) >= 5 else 1)"; then \
@@ -86,13 +93,14 @@ RUN if [ "${INSTALL_SWIFT}" = "1" ]; then set -eu; \
       fi; \
       git clone --depth 1 --branch "${swift_ref}" "${TWINKLE_REPO}" /opt/src/ms-swift/twinkle; \
       python3 -m venv /opt/swift-venv; \
-      /opt/swift-venv/bin/pip install --no-cache-dir --upgrade pip && /opt/swift-venv/bin/pip install --no-cache-dir --extra-index-url "${TORCH_INDEX_URL}" torch; \
+      /opt/swift-venv/bin/pip install --no-cache-dir --upgrade pip && /opt/swift-venv/bin/pip install --no-cache-dir --extra-index-url "${TORCH_INDEX_URL}" torch torchvision; \
       /opt/swift-venv/bin/pip install --no-cache-dir -e /opt/src/ms-swift/twinkle; \
       if [ -d /opt/src/ms-swift/twinkle/twinkle_cs/client ]; then \
         /opt/swift-venv/bin/pip install --no-cache-dir -e /opt/src/ms-swift/twinkle/twinkle_cs/client; \
       fi; \
       /opt/swift-venv/bin/pip install --no-cache-dir -e /opt/src/ms-swift; \
-      /opt/swift-venv/bin/python -c "import swift, twinkle, twinkle_client, torch; print('swift', swift.__version__)"; \
+      /opt/swift-venv/bin/pip install --no-cache-dir -U qwen_vl_utils; \
+      /opt/swift-venv/bin/python -c "import swift, twinkle, twinkle_client, torch, torchvision, qwen_vl_utils; print('swift', swift.__version__)"; \
     fi
 
 ENV PORT=7860 \

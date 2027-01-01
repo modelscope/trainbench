@@ -1601,7 +1601,7 @@ export const en: Partial<MessageTable> = {
   'api.srvServerCheckpointListFailed': 'Failed to list server-side checkpoints: {reason}',
   'api.srvServerCheckpointCleanFailed': 'Failed to clean server-side checkpoints: {reason}',
   'api.srvServerCheckpointNoRunId': 'Server run id not echoed back yet (training is still starting or the adapter has not been created); no checkpoints to clean',
-  'api.srvUnsupportedRlType': 'Unsupported rl_type: {type} (dpo/kto/orpo/cpo/simpo/rm/grpo/ppo/rft/gkd)',
+  'api.srvUnsupportedRlType': 'Unsupported rl_type: {type} (dpo/kto/orpo/cpo/simpo/rm/grpo/ppo/rft/gkd/real)',
   'api.srvNoTrainDatasetSelected': 'Select at least one training dataset',
   'api.srvNoDatasetSelected': 'Select at least one evaluation dataset',
   'api.srvLocalEvalNeedsBase': 'Local evaluation requires local.model (base model)',

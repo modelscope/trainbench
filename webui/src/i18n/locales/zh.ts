@@ -1603,7 +1603,7 @@ export const zh = {
   'api.srvServerCheckpointListFailed': 'server 侧 checkpoint 枚举失败: {reason}',
   'api.srvServerCheckpointCleanFailed': 'server 侧 checkpoint 清理失败: {reason}',
   'api.srvServerCheckpointNoRunId': 'server run id 尚未回显（训练还在启动或 adapter 未创建），无 checkpoint 可清理',
-  'api.srvUnsupportedRlType': '不支持的 rl_type: {type}（dpo/kto/orpo/cpo/simpo/rm/grpo/ppo/rft/gkd）',
+  'api.srvUnsupportedRlType': '不支持的 rl_type: {type}（dpo/kto/orpo/cpo/simpo/rm/grpo/ppo/rft/gkd/real）',
   'api.srvNoTrainDatasetSelected': '至少选择一个训练数据集',
   'api.srvNoDatasetSelected': '至少选择一个评测集',
   'api.srvLocalEvalNeedsBase': '本地直评需要 local.model（底座模型）',

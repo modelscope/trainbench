@@ -559,7 +559,7 @@ const MODEL_STRUCTURE_PROBE = "import sys, json, os, glob, struct, re\nmodel = s
 /** Cache of model-structure probe results: model structure does not change across restarts, so the probe is not started on every dialog open */
 const modelStructureCache = new Map<string, Record<string, unknown>>();
 /* Reward rule-name registry probe: decides whether orm/prm entries are rule names (no group) or model ids (own group) */
-const ORM_RULES_PROBE = "import json\nout = {}\ntry:\n    from swift.dev.reward.orm import orms\n    out['orm'] = sorted(orms)\nexcept Exception:\n    out['orm'] = []\ntry:\n    import swift.dev.reward as _rw\n    out['prm'] = sorted(getattr(getattr(_rw, 'prm', None) or object(), 'prm_scorers', {}))\nexcept Exception:\n    out['prm'] = []\nprint(json.dumps(out))\n";
+const ORM_RULES_PROBE = "import json\nout = {}\ntry:\n    from swift.dev.reward import reward_rules\n    out['orm'] = sorted(reward_rules)\nexcept Exception:\n    out['orm'] = []\ntry:\n    import swift.dev.reward as _rw\n    out['prm'] = sorted(getattr(getattr(_rw, 'prm', None) or object(), 'prm_scorers', {}))\nexcept Exception:\n    out['prm'] = []\nprint(json.dumps(out))\n";
 let ormRulesCache: Record<string, unknown> | null = null;
 
 function listCatalog(): Promise<{ models: CatalogEntry[]; datasets: CatalogEntry[] }> {
@@ -1638,7 +1638,7 @@ interface TrainTask {
   name?: string;
   /* Adopted tasks have no subprocess handle, only the recorded pid */
   pid?: number;
-  /* v5 has only three training commands: sft / pt / rl. dpo, grpo, gkd, opsd and others are all algorithm variants of `swift rl --rl_type <t>` (the 12-value Literal of RLConfig.rl_type), not standalone commands; the module name is derived as swift.dev.cli.<taskType>. 'code' is a fourth form: user-written Python against the swift.dev native API, saved to workspace/train-code/<id>.py and run by the interpreter (POST mode='code'). */
+  /* v5 has only three training commands: sft / pt / rl. dpo, grpo, gkd, real and others are all algorithm variants of `swift rl --rl_type <t>` (the 11-value Literal of RLConfig.rl_type), not standalone commands; the module name is derived as swift.dev.cli.<taskType>. 'code' is a fourth form: user-written Python against the swift.dev native API, saved to workspace/train-code/<id>.py and run by the interpreter (POST mode='code'). */
   taskType: 'sft' | 'pt' | 'rl' | 'code';
   model: string;
   datasets: string[];
@@ -7173,9 +7173,9 @@ if (req.method === 'POST' && !seg0) {
                 return;
               }
             }
-            /* rl's algorithm choice is --rl_type (a 12-value Literal on RLConfig.rl_type). Falls back to dpo when omitted (same as the CLI default); a value outside the Literal is rejected, otherwise it would only blow up at python parse time and TrainBench would just see a failed task. */
+            /* rl's algorithm choice is --rl_type (an 11-value Literal on RLConfig.rl_type). Falls back to dpo when omitted (same as the CLI default); a value outside the Literal is rejected, otherwise it would only blow up at python parse time and TrainBench would just see a failed task. */
             const RL_TYPES = new Set([
-              'dpo', 'orpo', 'simpo', 'kto', 'cpo', 'rm', 'ppo', 'grpo', 'gkd', 'opsd', 'mopd', 'rft',
+              'dpo', 'orpo', 'simpo', 'kto', 'cpo', 'rm', 'ppo', 'grpo', 'gkd', 'rft', 'real',
             ]);
             if (taskType === 'rl') {
               const rlType = params.rl_type === undefined ? 'dpo' : String(params.rl_type);

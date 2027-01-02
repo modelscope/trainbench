@@ -51,8 +51,10 @@ def load_rows(path: str) -> list:
                     rows.append(rec)
                 else:
                     q = rec.get("query") or rec.get("question") or rec.get("prompt")
-                    a = rec.get("response") or rec.get("answer")
-                    if q and a:
+                    a = rec.get("response")
+                    if not a and not isinstance(a, (int, float)):
+                        a = rec.get("answer")
+                    if q and (a or isinstance(a, (int, float))):
                         rows.append({"messages": [{"role": "user", "content": str(q)}, {"role": "assistant", "content": str(a)}]})
     return rows
 

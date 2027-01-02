@@ -84,8 +84,13 @@ def main() -> None:
     def failure_to_row(f: dict) -> dict:
         """Failure case -> training row; the expected answer becomes the assistant turn."""
         question = f.get("question") or f.get("query") or f.get("prompt") or ""
-        expected = f.get("expected") or f.get("answer") or f.get("ground_truth") or ""
-        if not question or not expected:
+        # Zero and False are supervised answers, even if another key is populated.
+        expected = next(
+            (value for value in (f.get("expected"), f.get("answer"), f.get("ground_truth"))
+             if value or isinstance(value, (int, float))),
+            None,
+        )
+        if not question or expected is None:
             return {}
         msgs = [{"role": "user", "content": str(question)}]
         if args.strategy == "scaffold":

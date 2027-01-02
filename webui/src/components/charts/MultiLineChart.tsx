@@ -2,7 +2,7 @@
 
 import { useId } from 'react';
 import { neutral } from '@/theme/theme';
-import { formatYTicks, trainingStepTicks } from './chartTicks';
+import { chartBounds, formatYTicks, trainingStepTicks } from './chartTicks';
 
 /** Multi-series line chart (compare page): same minimal SVG route as LineChart, except the y domain is the union of all series (ablation losses share a scale so convergence speed is comparable), one color per line, task names in the legend. Each series is sampled independently: experiments with unaligned steps (different max_steps / logging_steps) each draw their own curve with no interpolation - interpolation would fabricate data. */
 export interface ChartSeries {
@@ -28,16 +28,10 @@ export function MultiLineChart({
   /* bottom fits two rows below the axis: tick numbers (+18) and the axis title (H-6) on separate lines - 28 squeezed them into a 6px baseline gap, and in integer mode the rightmost tick sits at the canvas edge right over the title (same fix as LineChart) */
   const pad = { top: 16, right: 16, bottom: 40, left: 52 };
 
-  /* Union of all series' points (including single-point series: no line, but a dot) */
-  const all = series.flatMap((s) => s.points);
-  if (all.length === 0) return null;
-
-  const xs = all.map((p) => p.x);
-  const ys = all.map((p) => p.y);
-  const xMin = Math.min(...xs);
-  const xMax = Math.max(...xs);
-  const yMin = Math.min(...ys);
-  const yMax = Math.max(...ys);
+  const legendId = `multi-chart-${useId().replace(/:/g, '')}`;
+  const bounds = chartBounds(series.map((s) => s.points));
+  if (!bounds) return null;
+  const { xMin, xMax, yMin, yMax } = bounds;
   const yPad = (yMax - yMin) * 0.12 || 0.1;
   const yLo = yMin - yPad;
   const yHi = yMax + yPad;
@@ -48,8 +42,6 @@ export function MultiLineChart({
   const yTicks = Array.from({ length: 5 }, (_, i) => yLo + ((yHi - yLo) / 4) * i);
   const yLabels = formatYTicks(yTicks);
   const xTicks = trainingStepTicks(xMin, xMax);
-
-  const legendId = `multi-chart-${useId().replace(/:/g, '')}`;
 
   return (
     <div>

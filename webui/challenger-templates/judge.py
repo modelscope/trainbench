@@ -8,6 +8,7 @@ guards: read-only inputs; scores never overwrite an existing file (--out must be
 
 import argparse
 import json
+import math
 import os
 import sys
 
@@ -47,13 +48,10 @@ def main() -> None:
         pred_field = spec.get("predict", "prediction")
 
         def judge_row(row: dict) -> float:
-            try:
-                return 1.0 if str(row.get(expect_field)).strip() == str(row.get(pred_field)).strip() else 0.0
-            except Exception:
-                return 0.0
-
-        for row in rows:
-            results.append({"score": judge_row(row), "row": row})
+            expected, prediction = row.get(expect_field), row.get(pred_field)
+            if expected is None or prediction is None:
+                raise ValueError(f"缺少有效的评分字段: {expect_field}, {pred_field}")
+            return 1.0 if str(expected).strip() == str(prediction).strip() else 0.0
     else:
         # llm mode: one request per row for a 0-1 score under the rubric; per-row failures record null,
         # the overall score averages non-null rows; all-failed exits with an error instead of a fake score.
@@ -80,13 +78,16 @@ def main() -> None:
             )
             with urllib.request.urlopen(req, timeout=60) as resp:
                 body = json.loads(resp.read())
-            return max(0.0, min(1.0, float(body["choices"][0]["message"]["content"].strip())))
+            score = float(body["choices"][0]["message"]["content"].strip())
+            if not math.isfinite(score):
+                raise ValueError("模型评分必须为有限数值")
+            return max(0.0, min(1.0, score))
 
-        for row in rows:
-            try:
-                results.append({"score": judge_row(row), "row": row})
-            except Exception as e:
-                results.append({"score": None, "error": str(e), "row": row})
+    for row in rows:
+        try:
+            results.append({"score": judge_row(row), "row": row})
+        except Exception as e:
+            results.append({"score": None, "error": str(e), "row": row})
 
     scored = [r["score"] for r in results if r.get("score") is not None]
     if not scored:

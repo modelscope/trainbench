@@ -1734,31 +1734,34 @@ function syncTrainMetricsFile(task: TrainTask): void {
     /* New metrics on disk also count as task activity (remote mode has no stdout pushes; this is the only stamp) */
     task.updatedAt = touchStamp();
     const metrics: TrainMetric[] = [];
+    // Keep numeric strings from the tracker, but don't turn null, blanks or flags into chart points.
+    const metricNumber = (value: unknown): number =>
+      typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
     for (const line of readFileSync(file, 'utf-8').split('\n')) {
       if (!line.trim()) continue;
       try {
         const r = JSON.parse(line) as Record<string, unknown>;
-        const step = Number(r.step);
-        const loss = Number(r.loss);
+        const step = metricNumber(r.step);
+        const loss = metricNumber(r.loss);
         if (!Number.isInteger(step) || !Number.isFinite(loss)) continue;
         /* lr comes in two forms: 'learning rate' from the CLI side (including multi-param-group variants) and lr from the runtime side */
         let lr: number | undefined;
         for (const [k, v] of Object.entries(r)) {
           if (k === 'lr' || k.startsWith('learning rate')) {
-            const n = Number(v);
+            const n = metricNumber(v);
             if (Number.isFinite(n)) {
               lr = n;
               break;
             }
           }
         }
-        const gradNorm = Number(r.grad_norm);
-        const totalSteps = Number(r.total_steps);
+        const gradNorm = metricNumber(r.grad_norm);
+        const totalSteps = metricNumber(r.total_steps);
         /* All other numeric keys go into extra (reward, rewards/margins, etc.), same rule as log parsing */
         const extra: Record<string, number> = {};
         for (const [k, v] of Object.entries(r)) {
           if (k === 'step' || k === 'loss' || k === 'grad_norm' || k === 'lr' || k === 'epoch' || k === 'total_steps' || k.startsWith('learning rate')) continue;
-          const n = Number(v);
+          const n = metricNumber(v);
           if (Number.isFinite(n)) extra[k] = n;
         }
         metrics.push({
